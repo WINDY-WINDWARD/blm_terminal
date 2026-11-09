@@ -1,5 +1,12 @@
 # Screener.in Integration
 
+> **Historical design doc.** The browser-cookie approach described below (reading the `sessionid`
+> cookie out of the local Chrome profile with `rookiepy`) was **removed** for legal safety. Screener.in
+> data is now fetched through the consent-gated browser harvester
+> (`harvest_public_html` in `backend/app/services/browser_harvester.py`), and `rookiepy` is no longer a
+> dependency. The sections below are kept as a record of the original implementation; do not follow the
+> `pip install rookiepy` or cookie-extraction steps.
+
 ## Overview
 
 This document describes how to implement a screener.in data endpoint in the FastAPI analytics

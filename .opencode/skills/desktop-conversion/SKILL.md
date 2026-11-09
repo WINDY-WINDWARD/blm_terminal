@@ -31,7 +31,7 @@ description: Strict technical guidelines for converting BLM Terminal into a mult
 ### 3. Backend Packaging (PyInstaller)
 * **Command**: `pyinstaller --name blm-backend --onefile backend/main.py --add-data "backend/alembic:alembic" --add-data "backend/alembic.ini:."`
 * **OS-Safe Paths**: Modify `backend/main.py` and `backend/app/config.py` to accept `LOG_DIR` and `DB_PATH` from environment variables. Do NOT write to `Path(__file__).parent / "logs"` as it points to `sys._MEIPASS` inside a PyInstaller bundle and will fail or delete logs.
-* **Hidden Imports**: Ensure `aiosqlite`, `rookiepy`, and SQLite SQLAlchemy dialects are included.
+* **Hidden Imports**: Ensure `aiosqlite`, `newspaper`, `passlib.handlers.bcrypt`, `python_multipart`, and SQLite SQLAlchemy dialects are included. Do not add browser-cookie libraries — cookie extraction was removed; the backend only reads pre-exported pickle files.
 * **Deprecation**: Completely ignore and drop support for `run_mcp_stdio.py`.
 
 ### 4. Distribution (`electron-builder`)

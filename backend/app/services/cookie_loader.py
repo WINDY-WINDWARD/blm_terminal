@@ -96,35 +96,3 @@ def load_cookies_from_pickle(service: str) -> list[dict[str, Any]] | None:
     except Exception as e:
         logger.warning("Failed to load pickle for %s: %s", service, e)
         return None
-
-
-def _extract_name_value(cookies: list[dict[str, Any]]) -> dict[str, str]:
-    """Flatten cookie list to ``{name: value}``."""
-    out: dict[str, str] = {}
-    for c in cookies:
-        name = c.get("name")
-        if name:
-            out[name] = c.get("value", "")
-    return out
-
-
-def load_browser_cookies(
-    service: str,
-    domain: str,
-    allowed_names: list[str] | None = None,
-    browsers: tuple[str, ...] = ("chrome", "firefox"),
-) -> dict[str, str]:
-    """Load cookies for ``service`` from pickle if present."""
-    # 1. Try pickle
-    pickle_cookies = load_cookies_from_pickle(service)
-    if pickle_cookies:
-        extracted = _extract_name_value(pickle_cookies)
-        if allowed_names is not None:
-            extracted = {k: v for k, v in extracted.items() if k in allowed_names}
-        if allowed_names is None or "sessionid" not in allowed_names or extracted.get("sessionid"):
-            if extracted:
-                logger.info("Using %s cookies from pickle file", service)
-                return extracted
-
-    logger.debug("No %s cookies found in any source", service)
-    return {}

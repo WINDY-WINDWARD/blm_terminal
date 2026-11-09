@@ -14,8 +14,8 @@ Backend: **FastAPI** (`backend/`) serves NSE data via `/api/py/[...path]` proxy;
 ### External data providers
 
 - **NSE India** — quotes, OHLC, 52-week highs/lows, volume gainers, corporate filings (primary)
-- **screener.in** — fundamentals (P/E, ROCE, ROE, market cap, quarterly results) — requires Chrome session cookie via rookiepy
-- **morningstar.in** — fair value estimate, uncertainty rating — requires rookiepy cookies
+- **screener.in** — fundamentals (P/E, ROCE, ROE, market cap, quarterly results) — fetched through the consent-gated browser harvester (`harvest_public_html` in `app/services/browser_harvester.py`); no browser cookie extraction
+- **morningstar.in** — fair value estimate, uncertainty rating — session tokens minted through the same consent-gated anonymous browser harvester; no browser cookie extraction
 - **iinvest.cogencis.com** — backup/enrichment for the FDM widget **and primary source for company news**: 18 read-only data endpoints (announcements, board meetings, corporate actions, insider trading, pledged shares, key shareholders, legal cases, block deals, news, peer comparison, OHLC timeseries). Auth requires the `next-auth.token` JWT harvested from the iinvest SPA via the consent-gated headless browser (`harvest_local_storage` in `app/services/browser_harvester.py`) or the consent-gated `/api/login` guest flow — so company news and iinvest-backed deals need Advanced Extraction consent (Safe Mode disables them server-side; the browser itself is provisioned on demand after consent — see Settings → Data Extraction & Privacy → browser status). Without consent those surfaces stay empty. The `/api/v1/news/stories` (full) endpoint is faster and deterministic, so it's the default for the NewsWidget's company tab and the `get_company_news` MCP tool. **iinvest does NOT pre-tag sentiment/threat** — NLP is run locally via `app/services/nlp_service.analyze_article_dict` on each article after fetch, same as the MoneyControl and RSS flows. MoneyControl stays as a fallback (and for breadth). See `docs/reference/backend/iinvest.md` for architecture and `docs/guides/iinvest-integration.md` for the integration guide.
 
 ---
@@ -173,7 +173,7 @@ blm-mcp-bundle/  # Claude Desktop MCP plugin (52 tools: 32 base + 20 iinvest_*)
 - Pydantic v2 for schemas.
 - Alembic for migrations.
 - Use `httpx.AsyncClient` (not `requests`) for outbound HTTP.
-- Morningstar: uses `rookiepy` for browser cookies, stores `morningstar_id` in StockUniverse.
+- Morningstar: mints anonymous session tokens via the consent-gated browser harvester, stores `morningstar_id` in StockUniverse.
 
 ---
 

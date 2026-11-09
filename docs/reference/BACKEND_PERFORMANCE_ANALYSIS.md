@@ -1,5 +1,10 @@
 # Backend Performance Analysis & Optimization Guide
 
+> **Note (2026-10):** the browser-cookie code analysed here (`rookiepy` calls in `news_fetcher.py` and
+> `mc_market_fetcher.py`) has since been removed. Those modules now read pre-exported pickle files via
+> `cookie_loader.load_cookies_from_pickle`, and `rookiepy` is no longer a dependency. Line references
+> and code excerpts below reflect the March 2026 source.
+
 **Document Version:** 1.3  
 **Date:** 2026-03-20  
 **Author:** AI Engineering Review  
