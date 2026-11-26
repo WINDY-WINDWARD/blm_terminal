@@ -115,6 +115,7 @@ export interface RoutesListResponse {
 export interface RouteModelCatalogModel {
   id: string;
   label: string;
+  reasoning_levels?: string[];
 }
 
 export interface RouteModelCatalogEntry {

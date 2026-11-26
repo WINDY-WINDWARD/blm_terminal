@@ -44,6 +44,7 @@ export interface ModelOption {
   id: string;
   label: string;
   is_free?: boolean;
+  reasoning_levels?: string[];
 }
 
 export interface SessionSummary {

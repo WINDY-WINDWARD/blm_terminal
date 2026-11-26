@@ -733,6 +733,17 @@ class ProxyManagementClient:
             raise ProxySupervisorError("Invalid credential listing response")
         return [redact_sensitive_data(entry) for entry in res["files"]]
 
+    async def get_model_definitions(self, channel: str) -> dict[str, Any]:
+        """Return the proxy's static model definitions for one channel.
+
+        The response carries ``thinking`` metadata (named levels or a budget
+        range) that the provider catalogs do not expose.
+        """
+        res = await self._request(
+            "GET", f"/v8/management/routing/model-definitions/{channel}"
+        )
+        return res if isinstance(res, dict) else {}
+
     async def get_credential_models(self, name: str) -> list[str]:
         res = await self._request("GET", "/v8/management/credentials/models", params={"name": name})
         if not isinstance(res, dict) or not isinstance(res.get("models"), list):

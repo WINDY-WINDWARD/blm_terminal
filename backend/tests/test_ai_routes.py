@@ -493,6 +493,28 @@ async def test_system_config_cannot_bypass_risk_gate(test_env):
 
 
 @pytest.mark.asyncio
+async def test_worker_reasoning_level_round_trip(test_env):
+    """The worker reasoning level persists and rejects unknown values."""
+    transport = httpx.ASGITransport(app=app)
+    async with httpx.AsyncClient(
+        transport=transport, base_url="http://test", headers=test_env["headers"]
+    ) as client:
+        saved = await client.put(
+            "/api/system-config/ai.worker_reasoning_level", json={"value": "HIGH"}
+        )
+        assert saved.status_code == 200
+
+        config = await client.get("/api/system-config")
+        assert config.status_code == 200
+        assert config.json()["ai.worker_reasoning_level"] == "high"
+
+        rejected = await client.put(
+            "/api/system-config/ai.worker_reasoning_level", json={"value": "ultra"}
+        )
+        assert rejected.status_code == 422
+
+
+@pytest.mark.asyncio
 async def test_enabling_unusable_route_does_not_steal_default(test_env):
     """Enabling a route that has no usable credentials/keys does not steal default route."""
     transport = httpx.ASGITransport(app=app)

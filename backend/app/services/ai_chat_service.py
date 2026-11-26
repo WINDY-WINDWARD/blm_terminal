@@ -1516,6 +1516,7 @@ async def run_chat_agent(
     user_id: int | None = None,
     document_context: str | None = None,
     allow_external_route: bool = False,
+    reasoning_level: str | None = None,
 ) -> AsyncGenerator[str, None]:
     system_prompt = _get_system_prompt(symbol, exchange, persona, mode)
     if document_context:
@@ -1539,5 +1540,6 @@ async def run_chat_agent(
         system_prompt=system_prompt,
         session_id=session_id,
         allow_external_route=allow_external_route,
+        reasoning_level=reasoning_level,
     ):
         yield chunk

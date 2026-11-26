@@ -529,6 +529,7 @@ def _build_turn_payload(
     messages: list[dict[str, Any]],
     tools: list[dict[str, Any]],
     max_tokens: int | None,
+    reasoning_level: str | None = None,
 ) -> dict[str, Any]:
     payload: dict[str, Any] = {
         "model": model,
@@ -538,6 +539,8 @@ def _build_turn_payload(
         "stream": True,
         "messages": messages,
     }
+    if reasoning_level:
+        payload["reasoning_effort"] = reasoning_level
     if tools:
         payload["tools"] = tools
         payload["tool_choice"] = "auto"
@@ -663,6 +666,7 @@ async def _run_openai_loop(
     first_delta_deadline: float | None = None,
     idle_delta_deadline: float | None = None,
     total_stream_cap: float | None = None,
+    reasoning_level: str | None = None,
 ) -> AsyncGenerator[str, None]:
     if not base_url:
         raise RuntimeError("No base_url provided to _run_openai_loop")
@@ -699,7 +703,7 @@ async def _run_openai_loop(
             yield json.dumps({"type": "done"})
             return
 
-        payload = _build_turn_payload(model, messages, tools, max_tokens)
+        payload = _build_turn_payload(model, messages, tools, max_tokens, reasoning_level)
         turn_gen = _run_stream_turn(
             client=client,
             url=url,
@@ -824,6 +828,7 @@ async def stream_chat_completion(
     allow_external_route: bool = False,
     first_delta_deadline: float | None = None,
     idle_delta_deadline: float | None = None,
+    reasoning_level: str | None = None,
 ) -> AsyncGenerator[str, None]:
     active_route_id = await resolve_active_route_id()
     qualified = model if is_route_model_id(model) else map_legacy_model_to_route(model, active_route_id)
@@ -839,6 +844,17 @@ async def stream_chat_completion(
         return
 
     session_id_str = str(session_id).strip() if (session_id is not None and str(session_id).strip()) else f"blm-{uuid.uuid4().hex[:12]}"
+
+    effective_reasoning = None
+    if reasoning_level:
+        from app.services.model_capabilities import resolve_effective_level
+
+        effective_reasoning = await resolve_effective_level(
+            route_id,
+            upstream_model,
+            reasoning_level,
+            has_tools=bool(tools),
+        )
 
     from app.services.direct_proxy_routes import direct_proxy_prefix, get_direct_route
 
@@ -913,6 +929,7 @@ async def stream_chat_completion(
             first_delta_deadline=first_delta_deadline if first_delta_deadline is not None else _FIRST_DELTA_DEADLINE,
             idle_delta_deadline=idle_delta_deadline if idle_delta_deadline is not None else _IDLE_DELTA_DEADLINE,
             total_stream_cap=_TOTAL_STREAM_CAP,
+            reasoning_level=effective_reasoning,
         ))
 
     async def _first_event(stream):

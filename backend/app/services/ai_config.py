@@ -241,6 +241,36 @@ async def get_configured_hunter_model() -> str:
     return map_legacy_model_to_route(hunter_model, active_route, preserve_qualified=True)
 
 
+async def get_configured_worker_reasoning_level() -> str:
+    """Return the reasoning level for background worker models.
+
+    The default is ``medium``. ``default`` means the app omits the parameter and
+    the provider chooses.
+    """
+    from app.services.model_capabilities import CANONICAL_LEVELS, DEFAULT_LEVEL
+
+    level = DEFAULT_LEVEL
+    try:
+        from app.database import AsyncSessionLocal
+        from app.models.system_config import SystemConfig
+
+        async with AsyncSessionLocal() as session:
+            res = await session.execute(
+                select(SystemConfig.value).where(
+                    SystemConfig.key == "ai.worker_reasoning_level"
+                )
+            )
+            db_val = res.scalar_one_or_none()
+            if db_val and db_val.strip():
+                level = db_val.strip().lower()
+    except Exception as e:
+        logger.warning("Failed to read ai.worker_reasoning_level from db: %s", e)
+
+    if level != "default" and level not in CANONICAL_LEVELS:
+        return DEFAULT_LEVEL
+    return level
+
+
 async def resolve_workflow_model(workflow_model: str | None, session=None) -> str:
     """Resolve the model for a workflow run.
 

@@ -18,6 +18,7 @@ from app.workers.lifecycle import _startup_pipeline_done
 from app.services.llm_provider import stream_chat_completion
 from app.services.ai_chat_service import BLM_TOOLS, _run_tools_parallel
 from app.services.redaction import redact_text
+from app.services.ai_config import get_configured_worker_reasoning_level
 
 logger = logging.getLogger(__name__)
 
@@ -349,6 +350,7 @@ async def _run_agent_loop(
     model: str,
     system_prompt: str | None = None,
     label: str = "Agent",
+    reasoning_level: str | None = None,
 ) -> str:
     seen_calls = set()
     async def executor(tool_calls: list[dict]) -> tuple[list[str], list[dict]]:
@@ -367,6 +369,7 @@ async def _run_agent_loop(
         # generation while the model is still reasoning.
         first_delta_deadline=600.0,
         idle_delta_deadline=600.0,
+        reasoning_level=reasoning_level,
     ):
         evt = json.loads(chunk)
         if evt["type"] == "token":
@@ -395,6 +398,7 @@ async def _run_agent_loop_retry(
     system_prompt: str | None,
     label: str,
     attempts: int = 3,
+    reasoning_level: str | None = None,
 ) -> str:
     """Run the agent loop, retrying transport/API errors (429, tokens, network).
 
@@ -405,7 +409,13 @@ async def _run_agent_loop_retry(
     last_err: Exception | None = None
     for i in range(attempts):
         try:
-            return await _run_agent_loop(messages, model, system_prompt, label=label)
+            return await _run_agent_loop(
+                messages,
+                model,
+                system_prompt,
+                label=label,
+                reasoning_level=reasoning_level,
+            )
         except Exception as e:
             last_err = e
             logger.warning("%s attempt %d/%d failed: %s", label, i + 1, attempts, type(e).__name__)
@@ -428,12 +438,14 @@ async def _call_hunter(db: AsyncSession, market_context: str = "") -> tuple[list
 
     hunter_model, verifier_model = await get_dynamic_models()
     full_prompt = sys_prompt + "\n\n" + json.dumps(messages)
+    reasoning_level = await get_configured_worker_reasoning_level()
     try:
         text = await _run_agent_loop_retry(
             messages=messages,
             model=hunter_model,
             system_prompt=sys_prompt,
             label="Hunter",
+            reasoning_level=reasoning_level,
         )
     except Exception as e:
         duration = int((time.time() - start_time) * 1000)
@@ -462,12 +474,14 @@ async def _call_verifier(db: AsyncSession, proposed_picks: list[dict], market_co
 
     hunter_model, verifier_model = await get_dynamic_models()
     full_prompt = sys_prompt + "\n\n" + json.dumps(messages)
+    reasoning_level = await get_configured_worker_reasoning_level()
     try:
         text = await _run_agent_loop_retry(
             messages=messages,
             model=verifier_model,
             system_prompt=sys_prompt,
             label="Verifier",
+            reasoning_level=reasoning_level,
         )
     except Exception as e:
         duration = int((time.time() - start_time) * 1000)
@@ -502,12 +516,14 @@ async def _call_evaluator(
 
     hunter_model, verifier_model = await get_dynamic_models()
     full_prompt = sys_prompt + "\n\n" + json.dumps(messages)
+    reasoning_level = await get_configured_worker_reasoning_level()
     try:
         text = await _run_agent_loop_retry(
             messages=messages,
             model=verifier_model,
             system_prompt=sys_prompt,
             label=f"Evaluator {pick_data.get('symbol', 'UNKNOWN')}",
+            reasoning_level=reasoning_level,
         )
     except Exception as e:
         duration = int((time.time() - start_time) * 1000)

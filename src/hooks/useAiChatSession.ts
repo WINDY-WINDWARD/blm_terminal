@@ -28,6 +28,7 @@ export interface UseAiChatSessionOptions {
   defaultModel: string;
   availableModels: ModelOption[];
   catalogData?: RouteModelCatalogResponse;
+  reasoningLevel: string;
   symbol: string;
   exchange: string;
   hasSentRef: React.MutableRefObject<boolean>;
@@ -60,6 +61,7 @@ export function useAiChatSession({
   defaultModel,
   availableModels,
   catalogData,
+  reasoningLevel,
   symbol,
   exchange,
   hasSentRef,
@@ -271,6 +273,7 @@ export function useAiChatSession({
             persona: activePersona,
             mode: sessionState.mode ?? 'research',
             document_ids: documentIds,
+            reasoning_level: reasoningLevel,
           }),
         });
 
@@ -490,7 +493,7 @@ export function useAiChatSession({
         setTimeout(() => inputRef.current?.focus(), 50);
       }
     },
-    [activeKey, sessionMap, defaultModel, symbol, exchange, patchSession, refetchSessions, activePersona, availableModels, catalogData, hasSentRef, setSessionMap, setActiveKey, inputRef],
+    [activeKey, sessionMap, defaultModel, symbol, exchange, patchSession, refetchSessions, activePersona, availableModels, catalogData, hasSentRef, setSessionMap, setActiveKey, inputRef, reasoningLevel],
   );
 
   const sendMessageRef = useRef(sendMessage);

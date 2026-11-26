@@ -7,10 +7,15 @@ import {
   activeExchangeAtom,
   activeSymbolAtom,
   aiChatModelAtom,
+  aiChatReasoningAtom,
   showAiDisclaimerAtom,
   showSettingsModalAtom,
   settingsModalTabAtom,
 } from '@/store/terminalStore';
+import {
+  levelsForModel,
+  snapReasoningLevel,
+} from '@/lib/reasoningLevels';
 
 import {
   formatBytes,
@@ -101,6 +106,8 @@ export function AiWidget() {
   const exchange = useAtomValue(activeExchangeAtom);
   const rememberedModel = useAtomValue(aiChatModelAtom);
   const setRememberedModel = useSetAtom(aiChatModelAtom);
+  const rememberedReasoning = useAtomValue(aiChatReasoningAtom);
+  const setRememberedReasoning = useSetAtom(aiChatReasoningAtom);
   const showAiDisclaimer = useAtomValue(showAiDisclaimerAtom);
   const hydrated = useHydrated();
 
@@ -140,6 +147,20 @@ export function AiWidget() {
     patchSession,
   } = useAiSessionPersistence(bootModel);
 
+  // Keep the reasoning level valid for the selected model: requested level,
+  // then medium, then high, then the highest level the model accepts.
+  const sessionModel = sessionMap.get(activeKey)?.model;
+  const reasoningModel =
+    sessionModel && availableModels.some((m) => m.id === sessionModel) ? sessionModel : bootModel;
+  const reasoningLevels = levelsForModel(availableModels, reasoningModel);
+  const effectiveReasoning = snapReasoningLevel(rememberedReasoning, reasoningLevels);
+
+  useEffect(() => {
+    if (effectiveReasoning !== rememberedReasoning) {
+      setRememberedReasoning(effectiveReasoning);
+    }
+  }, [effectiveReasoning, rememberedReasoning, setRememberedReasoning]);
+
   const { data: sessions = [], refetch: refetchSessions } = useQuery<SessionSummary[]>({
     queryKey: ['ai-chat-sessions'],
     queryFn: async () => {
@@ -174,6 +195,7 @@ export function AiWidget() {
     defaultModel,
     availableModels,
     catalogData,
+    reasoningLevel: effectiveReasoning,
     symbol,
     exchange,
     hasSentRef,
@@ -558,6 +580,9 @@ Then confirm what you created in one sentence.`;
             setActiveRunBanner(null);
             startNewChat(sessionMode);
           }}
+          reasoningLevel={effectiveReasoning}
+          reasoningLevels={reasoningLevels}
+          onReasoningLevelChange={(level) => setRememberedReasoning(level)}
         />
 
         {/* Workflow Run Banner */}

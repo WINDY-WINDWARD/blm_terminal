@@ -26,6 +26,7 @@ export function useSettingsConfig({
   const [openAlgoKeyConfigured, setOpenAlgoKeyConfigured] = useState(false);
   const [aiHunterModel, setAiHunterModel] = useState('');
   const [aiVerifierModel, setAiVerifierModel] = useState('');
+  const [aiWorkerReasoning, setAiWorkerReasoning] = useState('medium');
   const [systemConfigSaveStatus, setSystemConfigSaveStatus] = useState<string | null>(null);
   const [aiAuthStatus, setAiAuthStatus] = useState<{ provider: string; is_configured: boolean } | null>(null);
 
@@ -61,6 +62,9 @@ export function useSettingsConfig({
       setOpenAlgoKeyConfigured(Boolean(data['openalgo.api_key_configured']));
       if (typeof data['ai.hunter_model'] === 'string') setAiHunterModel(data['ai.hunter_model']);
       if (typeof data['ai.verifier_model'] === 'string') setAiVerifierModel(data['ai.verifier_model']);
+      if (typeof data['ai.worker_reasoning_level'] === 'string' && data['ai.worker_reasoning_level']) {
+        setAiWorkerReasoning(data['ai.worker_reasoning_level']);
+      }
       setConfigError(null);
     } catch (err) {
       if (requestGeneration !== configRequestGenerationRef.current) return;
@@ -174,6 +178,8 @@ export function useSettingsConfig({
     setAiHunterModel,
     aiVerifierModel,
     setAiVerifierModel,
+    aiWorkerReasoning,
+    setAiWorkerReasoning,
     systemConfigSaveStatus,
     aiAuthStatus,
     setAiAuthStatus,

@@ -161,9 +161,14 @@ ALLOWED_STRING_KEYS: set[str] = {
     "ai.codex_refresh_token",
     "ai.hunter_model",
     "ai.verifier_model",
+    "ai.worker_reasoning_level",
     "cliproxy.auto_update",
     "cliproxy.download_mirrors",
 }
+
+WORKER_REASONING_LEVELS: frozenset[str] = frozenset(
+    {"default", "none", "minimal", "low", "medium", "high", "xhigh", "max"}
+)
 
 SYSTEM_CONFIG_SECRET_KEYS: set[str] = {
     # Direct AI API keys
@@ -345,6 +350,8 @@ async def get_system_config(
             val = normalize_gemini_worker_model(val, default_tier="high")
         elif key == "ai.verifier_model" and val.startswith("gemini"):
             val = normalize_gemini_worker_model(val, default_tier="low")
+        elif key == "ai.worker_reasoning_level" and not val:
+            val = "medium"
         values[key] = val
 
     return values
@@ -397,6 +404,16 @@ async def update_system_config(
         val_str = normalize_gemini_worker_model(val_str, default_tier="high")
     elif key == "ai.verifier_model" and val_str.startswith("gemini"):
         val_str = normalize_gemini_worker_model(val_str, default_tier="low")
+    elif key == "ai.worker_reasoning_level":
+        val_str = val_str.lower()
+        if val_str not in WORKER_REASONING_LEVELS:
+            raise HTTPException(
+                status_code=422,
+                detail=(
+                    "Invalid reasoning level. Use one of: "
+                    + ", ".join(sorted(WORKER_REASONING_LEVELS))
+                ),
+            )
 
     await _enforce_risky_config_write(db, key, val_str)
 
