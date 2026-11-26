@@ -374,11 +374,33 @@ async def get_route_models(route_id: str, session=None, *, live_timeout: float =
     return _filter_chat_models(models)
 
 
-async def get_route_catalog(route_id: str, session=None, *, live_timeout: float = 5.0) -> list[dict[str, str]]:
+async def _attach_reasoning_levels(routes: list[dict]) -> None:
+    """Add the per-model ``reasoning_levels`` list to catalog entries."""
+    from app.services.model_capabilities import get_model_levels
+
+    for route in routes:
+        route_id = route.get("route_id", "")
+        for model in route.get("models", []):
+            upstream = model.get("label") or model.get("id", "")
+            model["reasoning_levels"] = await get_model_levels(route_id, upstream)
+
+
+async def get_route_catalog(
+    route_id: str,
+    session=None,
+    *,
+    live_timeout: float = 5.0,
+    include_reasoning_levels: bool = False,
+) -> list[dict[str, Any]]:
     """Return formatted route models for chat/selectors."""
     try:
         models = await get_route_models(route_id, session=session, live_timeout=live_timeout)
-        return [{"id": format_route_model_id(route_id, model), "label": model} for model in models]
+        catalog = [{"id": format_route_model_id(route_id, model), "label": model} for model in models]
+        if include_reasoning_levels:
+            await _attach_reasoning_levels(
+                [{"route_id": route_id, "models": catalog}]
+            )
+        return catalog
     except Exception as exc:
         logger.warning("get_route_catalog failed for %s: %s", route_id, exc)
         return []
@@ -389,6 +411,7 @@ async def get_all_route_catalogs(
     *,
     live_timeout: float = 5.0,
     total_timeout: float = 10.0,
+    include_reasoning_levels: bool = False,
 ) -> tuple[list[dict], list[dict]]:
     """Return catalog of all configured routes and safe warnings."""
     if session is None:
@@ -398,6 +421,7 @@ async def get_all_route_catalogs(
                 database,
                 live_timeout=live_timeout,
                 total_timeout=total_timeout,
+                include_reasoning_levels=include_reasoning_levels,
             )
 
     routes_out: list[dict] = []
@@ -559,5 +583,8 @@ async def get_all_route_catalogs(
                 })
         except Exception as exc:
             logger.warning("Failed fetching models for direct route %s: %s", route_id, exc)
+
+    if include_reasoning_levels:
+        await _attach_reasoning_levels(routes_out)
 
     return routes_out, warnings_out

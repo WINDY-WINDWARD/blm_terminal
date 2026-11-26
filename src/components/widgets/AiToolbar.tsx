@@ -7,6 +7,10 @@ import type { RouteModelCatalogResponse } from '@/types/aiRoutes';
 import { AiModelDropdown } from '@/components/widgets/AiModelDropdown';
 import { modeKnobClass, modeTrackClass } from '@/types/aiWidgetTypes';
 import { formatIst } from '@/lib/aiWorkflowTime';
+import {
+  REASONING_LABELS,
+  reasoningNoteForModel,
+} from '@/lib/reasoningLevels';
 
 export interface AiToolbarProps {
   sidebarOpen: boolean;
@@ -33,6 +37,9 @@ export interface AiToolbarProps {
   sessionMode: 'research' | 'script';
   onToggleMode: () => void;
   onNewChat: () => void;
+  reasoningLevel: string;
+  reasoningLevels: string[];
+  onReasoningLevelChange: (level: string) => void;
 }
 
 export function AiToolbar({
@@ -60,7 +67,11 @@ export function AiToolbar({
   sessionMode,
   onToggleMode,
   onNewChat,
+  reasoningLevel,
+  reasoningLevels,
+  onReasoningLevelChange,
 }: AiToolbarProps) {
+  const reasoningNote = reasoningNoteForModel(model);
   return (
     <div
       data-widget-tour="ai-toolbar"
@@ -128,6 +139,39 @@ export function AiToolbar({
           loadError={modelsError}
           onRetry={onRetryModels}
         />
+
+        {/* Reasoning Level Selector (separate from the model picker) */}
+        <label
+          data-testid="ai-reasoning-select"
+          title={
+            reasoningNote ??
+            (reasoningLevels.length
+              ? 'Reasoning effort for the selected model'
+              : 'This model does not expose reasoning levels; the provider default applies')
+          }
+          className={cn(
+            'flex items-center gap-1.5 px-2 py-1 rounded border bg-[#121216] border-[#27272a] text-[11px] font-mono transition-colors',
+            reasoningLevels.length ? 'hover:border-amber-400/40' : 'opacity-60',
+          )}
+        >
+          <span className="text-[9px] uppercase tracking-wider text-zinc-500 font-bold">Effort</span>
+          <select
+            aria-label="Reasoning effort"
+            value={reasoningLevel}
+            onChange={(event) => onReasoningLevelChange(event.target.value)}
+            disabled={isStreaming || reasoningLevels.length === 0}
+            className="bg-transparent text-terminal-amber font-semibold outline-none disabled:opacity-50 cursor-pointer disabled:cursor-not-allowed"
+          >
+            <option value="default" className="bg-[#121216] text-zinc-200">
+              Default
+            </option>
+            {reasoningLevels.map((level) => (
+              <option key={level} value={level} className="bg-[#121216] text-zinc-200">
+                {REASONING_LABELS[level] ?? level}
+              </option>
+            ))}
+          </select>
+        </label>
 
         {/* Active Context Stock Pill */}
         <div className="ml-auto flex items-center gap-1.5 bg-terminal-amber/10 border border-terminal-amber/30 px-2.5 py-1 rounded text-xs font-mono @3xl:ml-0">

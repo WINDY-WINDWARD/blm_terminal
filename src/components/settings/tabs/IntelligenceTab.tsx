@@ -6,6 +6,7 @@ import type { UseQueryResult } from '@tanstack/react-query';
 import type { RouteModelCatalogResponse, RouteModelCatalogEntry } from '@/types/aiRoutes';
 import { RouteModelSelect } from '@/components/ai/RouteModelSelect';
 import { cn } from '@/lib/utils';
+import { REASONING_LABELS, REASONING_LEVELS } from '@/lib/reasoningLevels';
 import { mcpServerEnabledAtom, mcpServerPortAtom, showAiDisclaimerAtom } from '@/store/terminalStore';
 import { BentoCard } from './BentoCard';
 import { CliproxyCoreCard } from './CliproxyCoreCard';
@@ -33,6 +34,8 @@ export interface IntelligenceTabProps {
   onAiHunterModelChange: (value: string) => void;
   aiVerifierModel: string;
   onAiVerifierModelChange: (value: string) => void;
+  aiWorkerReasoning: string;
+  onAiWorkerReasoningChange: (value: string) => void;
   routeModels: RouteModelCatalogEntry[];
   routeModelsQuery: UseQueryResult<RouteModelCatalogResponse, Error>;
   configLoading: boolean;
@@ -60,6 +63,8 @@ export function IntelligenceTab({
   onAiHunterModelChange,
   aiVerifierModel,
   onAiVerifierModelChange,
+  aiWorkerReasoning,
+  onAiWorkerReasoningChange,
   routeModels,
   routeModelsQuery,
   configLoading,
@@ -74,6 +79,32 @@ export function IntelligenceTab({
     setPortInput(String(mcpPort));
     setPortError(null);
   }, [mcpPort]);
+
+  // The hunter and verifier can run different models. Offer every level that
+  // either model accepts, and keep a stored level visible when none accepts it.
+  const workerLevels = React.useMemo<string[]>(() => {
+    const found = new Set<string>();
+    const matches = (modelId: string, label: string, value: string) =>
+      Boolean(value) &&
+      (value === modelId || value === label || value.endsWith(`/${modelId}`) || value.endsWith(`/${label}`));
+    for (const route of routeModels) {
+      for (const model of route.models) {
+        const selected =
+          matches(model.id, model.label, aiHunterModel) ||
+          matches(model.id, model.label, aiVerifierModel);
+        if (!selected) continue;
+        for (const level of model.reasoning_levels ?? []) found.add(level);
+      }
+    }
+    return REASONING_LEVELS.filter((level) => found.has(level));
+  }, [routeModels, aiHunterModel, aiVerifierModel]);
+
+  const workerLevelOptions = React.useMemo<string[]>(() => {
+    if (!aiWorkerReasoning || aiWorkerReasoning === 'default') return workerLevels;
+    return workerLevels.includes(aiWorkerReasoning)
+      ? workerLevels
+      : [aiWorkerReasoning, ...workerLevels];
+  }, [aiWorkerReasoning, workerLevels]);
 
   const handleToggle = (nextEnabled: boolean) => {
     setMcpEnabled(nextEnabled);
@@ -323,6 +354,32 @@ export function IntelligenceTab({
                   }}
                   onChange={onAiVerifierModelChange}
                 />
+              </div>
+              <div className="flex flex-col gap-1 max-w-xs text-xs">
+                <label htmlFor="worker-reasoning-select" className="text-white/70 text-[10px]">
+                  Reasoning Effort
+                </label>
+                <select
+                  id="worker-reasoning-select"
+                  value={aiWorkerReasoning}
+                  disabled={configLoading}
+                  aria-describedby="worker-reasoning-helper"
+                  onChange={(event) => onAiWorkerReasoningChange(event.target.value)}
+                  className="bg-terminal-bg border border-terminal-border px-2 py-1 text-white font-mono text-xs focus:outline-none focus:border-terminal-amber disabled:opacity-50"
+                >
+                  <option value="default">Default</option>
+                  {workerLevelOptions
+                    .filter((level) => level !== 'default')
+                    .map((level) => (
+                      <option key={level} value={level}>
+                        {REASONING_LABELS[level] ?? level}
+                        {workerLevels.includes(level) ? '' : ' (falls back)'}
+                      </option>
+                    ))}
+                </select>
+                <span id="worker-reasoning-helper" className="text-white/50 text-[10px]">
+                  Thinking depth for the hunter and verifier. Unsupported levels fall back to medium, then high.
+                </span>
               </div>
             </div>
           </BentoCard>

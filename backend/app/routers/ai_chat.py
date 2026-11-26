@@ -139,6 +139,10 @@ class ChatRequest(BaseModel):
     persona: str | None = Field(default=None, description="Optional analyst persona key: value | earnings | fno | macro")
     mode: Literal["research", "script"] | None = Field(default=None, description="Chat mode: research (default) or script (Script Lab — AI writes chart scripts).")
     document_ids: list[int] = Field(default_factory=list, description="Library documents to attach to this turn (max 5).")
+    reasoning_level: Literal["default", "none", "minimal", "low", "medium", "high", "xhigh", "max"] | None = Field(
+        default=None,
+        description="Requested reasoning effort. The backend snaps it to a level the model supports.",
+    )
 
 
 class AttachDocumentsRequest(BaseModel):
@@ -328,7 +332,7 @@ async def _resolve_provider_models(provider: str, api_key: str = "") -> list[dic
 
     if route_id.startswith("oauth:"):
         from app.services.route_catalog import get_route_catalog
-        return await get_route_catalog(route_id)
+        return await get_route_catalog(route_id, include_reasoning_levels=True)
     elif route_id.startswith("endpoint:"):
         stored_models: list[str] = []
         try:
@@ -343,8 +347,16 @@ async def _resolve_provider_models(provider: str, api_key: str = "") -> list[dic
         except Exception:
             pass
         from app.services.route_catalog import _filter_chat_models
+        from app.services.model_capabilities import get_model_levels
         stored_models = _filter_chat_models(list(stored_models))
-        return [{"id": format_route_model_id(route_id, m), "label": m} for m in stored_models]
+        return [
+            {
+                "id": format_route_model_id(route_id, m),
+                "label": m,
+                "reasoning_levels": await get_model_levels(route_id, m),
+            }
+            for m in stored_models
+        ]
     elif route_id.startswith("direct:"):
         from app.services.direct_model_catalog import (
             ProviderCatalogError,
@@ -383,15 +395,28 @@ async def _resolve_provider_models(provider: str, api_key: str = "") -> list[dic
             live = []
 
         if live:
+            from app.services.model_capabilities import get_model_levels
             return [
-                {"id": format_route_model_id(route_id, item["id"]), "label": item["label"]}
+                {
+                    "id": format_route_model_id(route_id, item["id"]),
+                    "label": item["label"],
+                    "reasoning_levels": await get_model_levels(route_id, item["id"]),
+                }
                 for item in live
             ]
 
         from app.services.route_catalog import get_route_models
+        from app.services.model_capabilities import get_model_levels
 
         models = await get_route_models(route_id)
-        return [{"id": format_route_model_id(route_id, m), "label": m} for m in models]
+        return [
+            {
+                "id": format_route_model_id(route_id, m),
+                "label": m,
+                "reasoning_levels": await get_model_levels(route_id, m),
+            }
+            for m in models
+        ]
 
     return []
 
@@ -415,12 +440,16 @@ async def get_chat_models() -> list[dict]:
     try:
         from app.services.route_catalog import get_all_route_catalogs
 
-        routes, _warnings = await get_all_route_catalogs()
+        routes, _warnings = await get_all_route_catalogs(include_reasoning_levels=True)
         flat: list[dict] = []
         for route in routes:
             route_label = route.get("label", route.get("route_id", ""))
             for m in route.get("models", []):
-                flat.append({"id": m["id"], "label": "[" + route_label + "] " + m["label"]})
+                flat.append({
+                    "id": m["id"],
+                    "label": "[" + route_label + "] " + m["label"],
+                    "reasoning_levels": m.get("reasoning_levels", []),
+                })
         if flat:
             return flat
     except Exception as exc:
@@ -433,7 +462,7 @@ async def get_chat_models() -> list[dict]:
 
         if active_route_id.startswith("oauth:"):
             from app.services.route_catalog import get_route_catalog
-            return await get_route_catalog(active_route_id)
+            return await get_route_catalog(active_route_id, include_reasoning_levels=True)
 
         elif active_route_id.startswith("endpoint:"):
             stored_models: list[str] = []
@@ -449,6 +478,7 @@ async def get_chat_models() -> list[dict]:
             except Exception:
                 pass
             from app.services.route_catalog import _filter_chat_models
+            from app.services.model_capabilities import get_model_levels
             stored_models = _filter_chat_models(list(stored_models))
             if not stored_models:
                 stored_models = ["default"]
@@ -457,6 +487,7 @@ async def get_chat_models() -> list[dict]:
                 {
                     "id": format_route_model_id(active_route_id, m),
                     "label": f"[Endpoint] {m}",
+                    "reasoning_levels": await get_model_levels(active_route_id, m),
                 }
                 for m in stored_models
             ]
@@ -466,11 +497,13 @@ async def get_chat_models() -> list[dict]:
             if not is_supported_direct_route(active_route_id):
                 return []
             from app.services.route_catalog import get_route_models
+            from app.services.model_capabilities import get_model_levels
             models = await get_route_models(active_route_id)
             return [
                 {
                     "id": format_route_model_id(active_route_id, m),
                     "label": m,
+                    "reasoning_levels": await get_model_levels(active_route_id, m),
                 }
                 for m in models
             ]
@@ -810,6 +843,7 @@ async def chat(
                 user_id=current_user.id,
                 document_context=document_context,
                 allow_external_route=True,
+                reasoning_level=request.reasoning_level,
             ):
                 # Track content and tool calls for persistence
                 try:

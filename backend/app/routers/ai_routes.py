@@ -570,6 +570,7 @@ async def acknowledge_route_risk(
 class RouteModelItem(BaseModel):
     id: str
     label: str
+    reasoning_levels: list[str] = []
 
 
 class RouteModelsEntry(BaseModel):
@@ -598,7 +599,7 @@ async def get_routes_models(
 ) -> RouteModelsResponse:
     """Return aggregated model catalog across all configured routes with partial results and warnings."""
     from app.services.route_catalog import get_all_route_catalogs
-    routes, warnings = await get_all_route_catalogs(session=db)
+    routes, warnings = await get_all_route_catalogs(session=db, include_reasoning_levels=True)
     return RouteModelsResponse(routes=routes, warnings=warnings)
 
 

@@ -65,6 +65,8 @@ export function buildTabPropsBundle(params: {
   setAiHunterModel: (val: string) => void;
   aiVerifierModel: string;
   setAiVerifierModel: (val: string) => void;
+  aiWorkerReasoning: string;
+  setAiWorkerReasoning: (val: string) => void;
   routeModels: RouteModelCatalogEntry[];
   routeModelsQuery: UseQueryResult<RouteModelCatalogResponse, Error>;
   configLoading: boolean;
@@ -143,6 +145,11 @@ export function buildTabPropsBundle(params: {
       onAiVerifierModelChange: (value: string) => {
         params.setAiVerifierModel(value);
         params.scheduleSystemConfigSave('ai.verifier_model', value);
+      },
+      aiWorkerReasoning: params.aiWorkerReasoning,
+      onAiWorkerReasoningChange: (value: string) => {
+        params.setAiWorkerReasoning(value);
+        params.scheduleSystemConfigSave('ai.worker_reasoning_level', value);
       },
       routeModels: params.routeModels,
       routeModelsQuery: params.routeModelsQuery,

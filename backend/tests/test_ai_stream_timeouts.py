@@ -277,7 +277,7 @@ async def test_ai_picks_worker_does_not_repeat_read_timeout(monkeypatch):
     """Within one AI Picks run, ReadTimeout must not be retried."""
     attempts = 0
 
-    async def mock_agent_loop(messages, model, system_prompt, label="Agent"):
+    async def mock_agent_loop(messages, model, system_prompt, label="Agent", reasoning_level=None):
         nonlocal attempts
         attempts += 1
         raise RuntimeError("Antigravity API error [ReadTimeout]: stream timed out")

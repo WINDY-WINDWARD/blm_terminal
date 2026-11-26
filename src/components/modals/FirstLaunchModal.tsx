@@ -28,6 +28,7 @@ import {
 import { ENGINE_WARM_LIMIT, useWarmupMessage } from '@/components/EngineWarmup';
 import { RouteModelSelect } from '@/components/ai/RouteModelSelect';
 import { useRouteModels } from '@/hooks/useRouteModels';
+import { REASONING_LABELS, REASONING_LEVELS } from '@/lib/reasoningLevels';
 
 type StepId = 'eula' | 'welcome' | 'backend' | 'admin' | 'consent' | 'ai' | 'models' | 'done';
 
@@ -123,6 +124,7 @@ export function FirstLaunchModal({ initialStep }: { initialStep?: StepId } = {})
   // background worker (AI picks) model selection
   const [hunterModel, setHunterModel] = useState('');
   const [verifierModel, setVerifierModel] = useState('');
+  const [workerReasoning, setWorkerReasoning] = useState('medium');
 
   useEffect(() => {
     setMounted(true);
@@ -133,7 +135,30 @@ export function FirstLaunchModal({ initialStep }: { initialStep?: StepId } = {})
 
   const step = STEPS[stepIdx].id;
   const routeModelsQuery = useRouteModels({ enabled: step === 'models' });
-  const routeModels = routeModelsQuery.data?.routes ?? [];
+  const routeModels = React.useMemo(
+    () => routeModelsQuery.data?.routes ?? [],
+    [routeModelsQuery.data],
+  );
+
+  // Offer every level that the chosen hunter or verifier model accepts.
+  const workerLevels = React.useMemo<string[]>(() => {
+    const found = new Set<string>();
+    const matches = (modelId: string, label: string, value: string) =>
+      Boolean(value) &&
+      (value === modelId || value === label || value.endsWith(`/${modelId}`) || value.endsWith(`/${label}`));
+    for (const route of routeModels) {
+      for (const model of route.models) {
+        if (!matches(model.id, model.label, hunterModel) && !matches(model.id, model.label, verifierModel)) continue;
+        for (const level of model.reasoning_levels ?? []) found.add(level);
+      }
+    }
+    return REASONING_LEVELS.filter((level) => found.has(level));
+  }, [routeModels, hunterModel, verifierModel]);
+
+  const workerLevelOptions = React.useMemo<string[]>(() => {
+    if (!workerReasoning || workerReasoning === 'default') return workerLevels;
+    return workerLevels.includes(workerReasoning) ? workerLevels : [workerReasoning, ...workerLevels];
+  }, [workerReasoning, workerLevels]);
 
   // Still in the warm-up window (no result yet, or failing for less than
   // ENGINE_WARM_LIMIT probes) — show lively loading copy instead of an error.
@@ -425,6 +450,20 @@ export function FirstLaunchModal({ initialStep }: { initialStep?: StepId } = {})
       queryClient.invalidateQueries({ queryKey: ['system-config'] });
     } catch (err: unknown) {
       if (isMountedRef.current) setAiMsg(errText(err, 'Could not save worker model'));
+    }
+  };
+
+  const handleWorkerReasoningChange = async (value: string) => {
+    setWorkerReasoning(value);
+    try {
+      await saveSystemConfig('ai.worker_reasoning_level', value);
+      queryClient.invalidateQueries({ queryKey: ['ai', 'routes'] });
+      queryClient.invalidateQueries({ queryKey: ['ai', 'status'] });
+      queryClient.invalidateQueries({ queryKey: ['ai', 'catalog'] });
+      queryClient.invalidateQueries({ queryKey: ['ai-chat-models'] });
+      queryClient.invalidateQueries({ queryKey: ['system-config'] });
+    } catch (err: unknown) {
+      if (isMountedRef.current) setAiMsg(errText(err, 'Could not save worker reasoning level'));
     }
   };
 
@@ -851,6 +890,30 @@ export function FirstLaunchModal({ initialStep }: { initialStep?: StepId } = {})
                   onRetry={() => void routeModelsQuery.refetch()}
                   onChange={(id) => void handleWorkerModelChange('ai.verifier_model', id)}
                 />
+                <div className="flex flex-col gap-1 text-xs">
+                  <label htmlFor="onboarding-worker-reasoning" className="text-white/70 text-[10px]">
+                    WORKER REASONING EFFORT
+                  </label>
+                  <select
+                    id="onboarding-worker-reasoning"
+                    value={workerReasoning}
+                    onChange={(event) => void handleWorkerReasoningChange(event.target.value)}
+                    className="bg-terminal-bg border border-terminal-border px-2 py-1 text-white font-mono text-xs focus:outline-none focus:border-terminal-amber disabled:opacity-50"
+                  >
+                    <option value="default">Default</option>
+                    {workerLevelOptions
+                      .filter((level) => level !== 'default')
+                      .map((level) => (
+                        <option key={level} value={level}>
+                          {REASONING_LABELS[level] ?? level}
+                          {workerLevels.includes(level) ? '' : ' (falls back)'}
+                        </option>
+                      ))}
+                  </select>
+                  <span className="text-white/50 text-[10px]">
+                    Thinking depth for the hunter and verifier. Unsupported levels fall back to medium, then high.
+                  </span>
+                </div>
               </div>
             )}
           </div>
@@ -864,7 +927,7 @@ export function FirstLaunchModal({ initialStep }: { initialStep?: StepId } = {})
               <li>Signed in as {auth?.user.username ?? '—'}.</li>
               <li>Extraction: {consent === true ? 'enabled' : consent === false ? 'Safe Mode' : '—'}.</li>
               <li>AI: {aiStatus?.isConfigured ? `connected (${aiStatus.provider})` : 'skipped — configure providers later in the provider manager'}.</li>
-              <li>Worker models: hunter {hunterModel || 'not set'}, verifier {verifierModel || 'not set'}.</li>
+              <li>Worker models: hunter {hunterModel || 'not set'}, verifier {verifierModel || 'not set'}, reasoning {workerReasoning}.</li>
               <li>Trading (OpenAlgo): add later in the Settings widget.</li>
             </ul>
             <p className="text-xs text-terminal-muted">

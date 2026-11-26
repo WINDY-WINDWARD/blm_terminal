@@ -397,6 +397,9 @@ export const moversCategoryAtom = atomWithStorage<string>('terminal.moversCatego
 /** Last model picked in the AI widget. Reused for new chats and after a restart. */
 export const aiChatModelAtom = atomWithStorage<string>('terminal.aiChatModel', '');
 
+/** Last reasoning level picked in the AI widget. `default` omits the parameter. */
+export const aiChatReasoningAtom = atomWithStorage<string>('terminal.aiChatReasoning', 'medium');
+
 /** Show the AI disclaimer overlays and banner inside the AI widgets. */
 export const showAiDisclaimerAtom = atomWithStorage<boolean>('terminal.showAiDisclaimer', true, undefined, {
   getOnInit: true,

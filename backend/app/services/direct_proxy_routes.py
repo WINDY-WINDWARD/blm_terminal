@@ -377,6 +377,22 @@ async def _get_go_session_id() -> str:
         return _GO_SESSION_FALLBACK
 
 
+def _direct_model_entry(spec: DirectRouteSpec, model: str) -> dict[str, Any]:
+    """Build one proxy model entry, declaring the levels it accepts.
+
+    CLIProxyAPI rejects or clamps a level that an ``openai-compatibility`` model
+    does not declare, so the documented levels are written into the config.
+    """
+    entry: dict[str, Any] = {"name": model}
+    if spec.section == "openai-compatibility":
+        from app.services.model_capabilities import curated_levels
+
+        levels = curated_levels(spec.provider, model)
+        if levels:
+            entry["thinking"] = {"levels": levels}
+    return entry
+
+
 async def build_direct_proxy_entries(session: Any = None) -> list[dict[str, Any]]:
     """Build CLIProxyAPI config entries for every configured direct provider.
 
@@ -416,7 +432,10 @@ async def build_direct_proxy_entries(session: Any = None) -> list[dict[str, Any]
             "prefix": direct_proxy_prefix(route_id),
         }
         if spec.models:
-            entry["models"] = [{"name": model} for model in spec.models]
+            entry["models"] = [
+                _direct_model_entry(spec, model)
+                for model in spec.models
+            ]
 
         if spec.section == "openai-compatibility":
             entry["base-url"] = spec.base_url

@@ -47,8 +47,8 @@ export function useAiModels(): UseAiModelsReturn {
       } catch {
         const res = await fetch('/api/py/ai/chat/models');
         if (!res.ok) throw new Error(`Model list unavailable (HTTP ${res.status})`);
-        const flat = (await res.json()) as { id: string; label: string }[];
-        const groups = new Map<string, { route_id: string; label: string; kind: string; provider: string; models: { id: string; label: string }[] }>();
+        const flat = (await res.json()) as { id: string; label: string; reasoning_levels?: string[] }[];
+        const groups = new Map<string, { route_id: string; label: string; kind: string; provider: string; models: { id: string; label: string; reasoning_levels?: string[] }[] }>();
         for (const m of flat) {
           const mid = /^blm:([^/]+)\/(.+)$/.exec(m.id);
           const routeId = mid ? mid[1] : 'unknown';
@@ -57,7 +57,11 @@ export function useAiModels(): UseAiModelsReturn {
           const label = bracket ? bracket[1] : routeId;
           const provider = routeId.includes(':') ? routeId.split(':')[1] : routeId;
           const g = groups.get(routeId) ?? { route_id: routeId, label, kind: 'oauth', provider, models: [] };
-          g.models.push({ id: m.id, label: bracket ? bracket[2] || short : short });
+          g.models.push({
+            id: m.id,
+            label: bracket ? bracket[2] || short : short,
+            reasoning_levels: m.reasoning_levels,
+          });
           groups.set(routeId, g);
         }
         return { routes: [...groups.values()], warnings: [] };
@@ -69,7 +73,11 @@ export function useAiModels(): UseAiModelsReturn {
   });
 
   const availableModels: ModelOption[] = (catalogData?.routes ?? []).flatMap((route) =>
-    route.models.map((m) => ({ id: m.id, label: `[${route.label}] ${m.label}` })),
+    route.models.map((m) => ({
+      id: m.id,
+      label: `[${route.label}] ${m.label}`,
+      reasoning_levels: m.reasoning_levels,
+    })),
   );
 
   const defaultModel = (() => {
