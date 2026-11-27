@@ -1071,7 +1071,7 @@ if INTERNAL_TOKEN:
 @app.middleware("http")
 async def launch_token_guard(request: Request, call_next) -> Response:  # type: ignore[type-arg]
     """Reject token-less local API calls (401). /health and public assets stay open."""
-    if request.url.path != "/health" and not request.url.path.startswith(("/api/mcp", "/api/skills")):
+    if request.url.path != "/health" and not request.url.path.startswith(("/api/mcp", "/api/skills/")):
         has_launch_token = bool(
             LAUNCH_TOKEN
             and _secrets.compare_digest(

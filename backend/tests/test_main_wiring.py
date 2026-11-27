@@ -42,6 +42,26 @@ async def test_scripts_router_mounted(method: str, path: str):
     ) as client:
         resp = await client.request(method, path)
     assert resp.status_code != 404, f"{method} {path} is not mounted"
+
+
+async def test_skills_router_mounted_and_token_exempt():
+    """The skills router is mounted at /api/skills and exempt from the launch
+    token guard, so external AI clients can fetch skills without a token."""
+    transport = httpx.ASGITransport(app=app)
+    async with httpx.AsyncClient(transport=transport, base_url="http://test") as client:
+        resp = await client.get("/api/skills/catalog/index.json")
+    assert resp.status_code == 200, "skills catalog must be mounted and token-exempt"
+    assert "skills" in resp.json()
+
+
+async def test_skills_guard_prefix_is_tight():
+    """Only /api/skills/ is exempt, not any sibling like /api/skillseven."""
+    transport = httpx.ASGITransport(app=app)
+    async with httpx.AsyncClient(transport=transport, base_url="http://test") as client:
+        resp = await client.get("/api/skillseven")
+    assert resp.status_code == 401, "sibling paths must not bypass the launch token guard"
+
+
 from unittest.mock import AsyncMock, MagicMock, patch
 
 @pytest.mark.asyncio
