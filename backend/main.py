@@ -60,6 +60,7 @@ from app.routers import (
 )
 from app.routers.cliproxy import router as cliproxy_router
 from app.routers.ai_workflows import router as ai_workflows_router
+from app.routers.skills import router as skills_router
 from app.workers.lifecycle import start_cache_cleanup
 from app.services.ai_summarizer import ai_summarizer
 from app.services.nse_client import nse_client
@@ -1069,8 +1070,8 @@ if INTERNAL_TOKEN:
 
 @app.middleware("http")
 async def launch_token_guard(request: Request, call_next) -> Response:  # type: ignore[type-arg]
-    """Reject token-less local API calls (401). /health stays open."""
-    if request.url.path != "/health" and not request.url.path.startswith("/api/mcp"):
+    """Reject token-less local API calls (401). /health and public assets stay open."""
+    if request.url.path != "/health" and not request.url.path.startswith(("/api/mcp", "/api/skills")):
         has_launch_token = bool(
             LAUNCH_TOKEN
             and _secrets.compare_digest(
@@ -1130,6 +1131,7 @@ app.include_router(ticker_router, prefix="/api")
 app.include_router(auth_router, prefix="/api")
 app.include_router(users_router, prefix="/api")
 app.include_router(cliproxy_router, prefix="/api")
+app.include_router(skills_router, prefix="/api/skills")
 
 if settings.is_development:
     from app.routers.notifications import _dev_router
