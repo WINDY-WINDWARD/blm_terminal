@@ -51,6 +51,7 @@ from app.services.screener_client import screener_client
 from app.services import screener as screener_service
 from app.services.news_fetcher import SOURCE_NAME, news_fetcher
 from app.services.skill_service import skill_service
+from app.mcp_skills_extension import SkillsExtension
 
 logger = logging.getLogger(__name__)
 
@@ -67,7 +68,11 @@ _MCP_INSTRUCTIONS = (
     "nse-stock-research before any NSE stock research task."
 )
 
-mcp = MCPServer("BLM Analytics", instructions=_MCP_INSTRUCTIONS)
+mcp = MCPServer(
+    "BLM Analytics",
+    instructions=_MCP_INSTRUCTIONS,
+    extensions=[SkillsExtension()],
+)
 
 # Symbol validation regex (same as in screener router)
 _SYMBOL_RE = re.compile(r"^[A-Z0-9._-]{1,30}$")
