@@ -44,7 +44,6 @@ export function ExternalAiSetupModal({ isOpen, onClose }: ExternalAiSetupModalPr
   const [mcpPort, setMcpPort] = useAtom(mcpServerPortAtom);
   const [storedClientId, setStoredClientId] = useAtom(externalAiClientIdAtom);
   const [, setShowAiProvidersModal] = useAtom(showAiProvidersModalAtom);
-  const [clientId, setClientId] = useState<ExternalAiClientId>(storedClientId);
   const [copyState, setCopyState] = useState<'idle' | 'copied' | 'error'>('idle');
   const copyTimer = useRef<number | null>(null);
 
@@ -65,12 +64,11 @@ export function ExternalAiSetupModal({ isOpen, onClose }: ExternalAiSetupModalPr
   if (!isOpen) return null;
 
   const selected =
-    EXTERNAL_AI_CLIENTS.find((client) => client.id === clientId) ?? EXTERNAL_AI_CLIENTS[0];
+    EXTERNAL_AI_CLIENTS.find((client) => client.id === storedClientId) ?? EXTERNAL_AI_CLIENTS[0];
   const port = validPort(mcpPort) ? mcpPort : DEFAULT_MCP_PORT;
   const prompt = generateSetupPrompt({ clientId: selected.id, port });
 
   const selectClient = (id: ExternalAiClientId) => {
-    setClientId(id);
     setStoredClientId(id);
   };
 

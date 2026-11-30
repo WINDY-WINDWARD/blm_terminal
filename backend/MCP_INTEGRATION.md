@@ -106,50 +106,71 @@ print(f"Discovered {len(data['result']['tools'])} tools")
 
 ## 4. Client Configurations
 
-If you changed the port from `4747`, replace `4747` with your configured port.
+Use the server name `blm-terminal` in every client. If you changed the port from `4747`, replace `4747` with your configured port.
+
+All clients use `http://127.0.0.1:<port>/api/mcp/mcp`. The endpoint has no authentication and binds to loopback only.
 
 ### Claude Code
 
-Run this command in your terminal:
-
 ```bash
-claude mcp add --transport http --scope user blm http://127.0.0.1:4747/api/mcp/mcp
+claude mcp add --transport http blm-terminal --scope user http://127.0.0.1:4747/api/mcp/mcp
 ```
+
+Set the request timeout to 600000 ms. Claude Code caps an idle session at five minutes. The native MCP skills extension needs Claude Code 2.1.331 or newer.
 
 ### Codex
 
-Run:
-
 ```bash
-codex mcp add blm --url http://127.0.0.1:4747/api/mcp/mcp
+codex mcp add blm-terminal --url http://127.0.0.1:4747/api/mcp/mcp
 ```
 
-Or add this configuration to `~/.codex/config.toml`:
+Or add this to `~/.codex/config.toml`:
 
 ```toml
-[mcp_servers.blm]
+mcp_optional_startup_grace_ms = 0
+
+[mcp_servers.blm-terminal]
 url = "http://127.0.0.1:4747/api/mcp/mcp"
+startup_timeout_sec = 30
+tool_timeout_sec = 120
+default_tools_approval_mode = "auto"
 ```
+
+Never set `required = true`. The Codex sandbox can block writes outside the workspace, so approve the skill install.
 
 ### Antigravity
 
-Add this configuration to `mcp_config.json`:
+Add this to `~/.gemini/config/mcp_config.json`:
 
 ```json
 {
   "mcpServers": {
-    "blm": {
-      "serverUrl": "http://127.0.0.1:4747/api/mcp/mcp"
+    "blm-terminal": {
+      "serverUrl": "http://127.0.0.1:4747/api/mcp/mcp",
+      "timeoutSeconds": 600
     }
   }
 }
 ```
 
+Antigravity has no MCP prompts and loads tools lazily. Delete any older duplicate entry, then restart.
+
 ### Gemini CLI
 
-```bash
-gemini mcp add --transport http --scope user blm http://127.0.0.1:4747/api/mcp/mcp
+Add this to `~/.gemini/settings.json`. The key is `httpUrl`, not `url`:
+
+```json
+{
+  "mcpServers": {
+    "blm-terminal": {
+      "httpUrl": "http://127.0.0.1:4747/api/mcp/mcp",
+      "timeout": 600000
+    }
+  }
+}
 ```
+
+If the config has an `mcp.allowed` allowlist, add `blm-terminal` to it. Gemini CLI asks for consent on every skill trigger.
 
 ### OpenCode
 
@@ -159,75 +180,91 @@ Add this to `~/.config/opencode/opencode.json`:
 {
   "$schema": "https://opencode.ai/config.json",
   "mcp": {
-    "blm": {
+    "blm-terminal": {
       "type": "remote",
       "url": "http://127.0.0.1:4747/api/mcp/mcp",
-      "enabled": true
+      "enabled": true,
+      "oauth": false
     }
   }
 }
 ```
 
-OpenCode can also read the live skill catalog at `http://127.0.0.1:4747/api/skills/catalog/index.json`.
+Set `oauth` to `false` so OpenCode does not start an OAuth flow against the loopback server. OpenCode reloads config without a restart. It can also read the live skill catalog at `http://127.0.0.1:4747/api/skills/catalog/index.json`.
 
 ### Claude Desktop
 
-Claude Desktop speaks stdio. Bridge it to the local endpoint with `mcp-remote` in `claude_desktop_config.json`:
+Claude Desktop speaks stdio and cannot call a plain loopback HTTP URL. Bridge it with `mcp-remote` in `claude_desktop_config.json`:
 
 ```json
 {
   "mcpServers": {
-    "blm": {
+    "blm-terminal": {
       "command": "npx",
-      "args": ["-y", "mcp-remote", "http://127.0.0.1:4747/api/mcp/mcp"]
+      "args": ["-y", "mcp-remote", "--allow-http", "--transport", "http-only", "http://127.0.0.1:4747/api/mcp/mcp"]
     }
   }
 }
 ```
 
-Windows path: `%APPDATA%\Claude\claude_desktop_config.json`. macOS path: `~/Library/Application Support/Claude/claude_desktop_config.json`.
+Windows path: `%APPDATA%\Claude\claude_desktop_config.json`. macOS path: `~/Library/Application Support/Claude/claude_desktop_config.json`. Keep each npx argument in its own array element with no spaces inside an argument. Quit Claude Desktop fully, then reopen it. Claude Desktop has no global skill folder, so upload the skill zip through Settings > Capabilities > Skills. The upload needs a paid plan with code execution enabled.
 
 ### Cursor
 
-Add this to `~/.cursor/mcp.json`:
+Add this to `~/.cursor/mcp.json`. Do not add a `type` field:
 
 ```json
 {
   "mcpServers": {
-    "blm": { "url": "http://127.0.0.1:4747/api/mcp/mcp" }
+    "blm-terminal": { "url": "http://127.0.0.1:4747/api/mcp/mcp" }
   }
 }
 ```
 
-### Cline
+Restart Cursor. It must be version 3.30 or newer to negotiate the modern protocol.
 
-Add this to the Cline MCP settings (`cline_mcp_settings.json`):
+### VS Code / Copilot
+
+Add this to `~/.copilot/mcp-config.json`. The `timeout` is required because the default is 30 seconds:
 
 ```json
 {
   "mcpServers": {
-    "blm": {
-      "type": "streamableHttp",
+    "blm-terminal": {
+      "type": "http",
       "url": "http://127.0.0.1:4747/api/mcp/mcp",
-      "disabled": false
+      "tools": ["*"],
+      "timeout": 600000
     }
   }
 }
 ```
 
-### Windsurf
+Prefer `~/.copilot/mcp-config.json` because `.vscode/mcp.json` is deprecated. Copilot has no MCP prompts. The native skills extension needs Copilot 1.147 or newer and a per-server approval. Use `${NAME}` syntax, never `${env:NAME}`.
 
-Add this to `~/.codeium/windsurf/mcp_config.json`:
+### Devin Desktop
+
+```bash
+devin mcp add -s user blm-terminal --url http://127.0.0.1:4747/api/mcp/mcp
+```
+
+Or add this to `%APPDATA%\devin\mcp_config.json`:
 
 ```json
 {
   "mcpServers": {
-    "blm": { "serverUrl": "http://127.0.0.1:4747/api/mcp/mcp" }
+    "blm-terminal": { "url": "http://127.0.0.1:4747/api/mcp/mcp" }
   }
 }
 ```
 
-The desktop app can generate the exact prompt for any of these clients. Open **Settings > Intelligence > Local MCP Server > Connect your own AI client**, pick the client, and copy the prompt.
+The `devin mcp add` command defaults to local scope, so pass `-s user`. Do not target the legacy Windsurf config file.
+
+### Other clients
+
+Use the same URL with the key names your client documents. Some clients want `serverUrl` or `httpUrl` instead of `url`. Some need an explicit `type`.
+
+The desktop app can generate the exact prompt for any of these clients. Open **Settings > Intelligence > External AI access**, pick the client, and copy the prompt.
 
 ---
 
@@ -242,13 +279,14 @@ Clients can load the skill through four layers:
 3. **Resources**: Each skill file is a `skill://<name>/<path>` resource, including the generated `references/tool-catalog.md`.
 4. **HTTP catalog**: `GET /api/skills/{name}/download` returns a zip of the folder (`?file=<relative-path>` returns one file). `GET /api/skills/catalog/index.json` lists the catalog. `GET /api/skills/catalog/{name}/{path}` returns one file.
 
-Global file install folders:
+The setup prompt writes the skill to four global folders. Four copies cover every file-based client:
 
-- Claude Code: `~/.claude/skills/<name>/SKILL.md`
-- Codex: `~/.codex/skills/<name>/SKILL.md`
-- OpenCode: `~/.config/opencode/skills/<name>/SKILL.md`
+- `~/.agents/skills/<name>/SKILL.md` for Codex, Cursor, Gemini CLI, OpenCode, Devin, and Antigravity CLI.
+- `~/.claude/skills/<name>/SKILL.md` for Claude Code.
+- `~/.copilot/skills/<name>/SKILL.md` for VS Code / Copilot.
+- `~/.gemini/config/skills/<name>/SKILL.md` for Antigravity.
 
-Clients without a global skill folder use `blm_get_skill` at runtime. The generated setup prompt in the desktop app handles all four layers for the selected client.
+Claude Desktop has no global folder and uses the manual zip upload. All installs are idempotent. Re-running the prompt updates the skill and keeps the existing server entry.
 
 ---
 

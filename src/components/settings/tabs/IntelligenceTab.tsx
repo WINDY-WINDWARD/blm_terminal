@@ -2,12 +2,19 @@
 
 import React from 'react';
 import { useAtom } from 'jotai';
-import type { UseQueryResult } from '@tanstack/react-query';
+import { useQuery, type UseQueryResult } from '@tanstack/react-query';
 import type { RouteModelCatalogResponse, RouteModelCatalogEntry } from '@/types/aiRoutes';
 import { RouteModelSelect } from '@/components/ai/RouteModelSelect';
 import { cn } from '@/lib/utils';
 import { REASONING_LABELS, REASONING_LEVELS } from '@/lib/reasoningLevels';
-import { mcpServerEnabledAtom, mcpServerPortAtom, showAiDisclaimerAtom, showExternalAiSetupAtom } from '@/store/terminalStore';
+import { EXTERNAL_AI_CLIENTS, buildMcpUrl, type ExternalAiClientId } from '@/lib/externalAiClients';
+import {
+  externalAiClientIdAtom,
+  mcpServerEnabledAtom,
+  mcpServerPortAtom,
+  showAiDisclaimerAtom,
+  showExternalAiSetupAtom,
+} from '@/store/terminalStore';
 import { BentoCard } from './BentoCard';
 import { CliproxyCoreCard } from './CliproxyCoreCard';
 import type { BrowserProvision } from './types';
@@ -72,9 +79,34 @@ export function IntelligenceTab({
   const [mcpEnabled, setMcpEnabled] = useAtom(mcpServerEnabledAtom);
   const [mcpPort, setMcpPort] = useAtom(mcpServerPortAtom);
   const [, setShowExternalAiSetup] = useAtom(showExternalAiSetupAtom);
+  const [externalAiClientId, setExternalAiClientId] = useAtom(externalAiClientIdAtom);
   const [showAiDisclaimer, setShowAiDisclaimer] = useAtom(showAiDisclaimerAtom);
   const [portInput, setPortInput] = React.useState<string>(String(mcpPort));
   const [portError, setPortError] = React.useState<string | null>(null);
+
+  const selectedExternalClient =
+    EXTERNAL_AI_CLIENTS.find((client) => client.id === externalAiClientId) ?? EXTERNAL_AI_CLIENTS[0];
+
+  const skillCatalogQuery = useQuery({
+    queryKey: ['skills-catalog'],
+    queryFn: async () => {
+      const response = await fetch('/api/skills-catalog');
+      if (!response.ok) {
+        throw new Error(`Skill catalog request failed (${response.status})`);
+      }
+      return (await response.json()) as {
+        skills?: Array<{ name: string; version: string }>;
+      };
+    },
+    staleTime: 5 * 60 * 1000,
+    retry: 1,
+  });
+  const researchSkill = skillCatalogQuery.data?.skills?.find(
+    (skill) => skill.name === 'nse-stock-research'
+  );
+  const effectivePort =
+    Number.isInteger(mcpPort) && mcpPort >= 1024 && mcpPort <= 65535 ? mcpPort : 4747;
+  const mcpEndpoint = buildMcpUrl(effectivePort);
 
   React.useEffect(() => {
     setPortInput(String(mcpPort));
@@ -461,14 +493,85 @@ export function IntelligenceTab({
           <p className="text-[10px] text-white/60 leading-relaxed font-mono">
             Fixed IP:PORT required for external MCP clients (Claude Code, Codex, Antigravity). Requires app restart to take effect.
           </p>
+        </div>
+      </BentoCard>
 
-          <button
-            type="button"
-            onClick={() => setShowExternalAiSetup(true)}
-            className="self-start mt-1 rounded px-3 py-1.5 text-[11px] font-medium bg-[#1a1d23] hover:bg-[#252830] text-zinc-200 border border-[#2d3139] transition"
-          >
-            Connect your own AI client
-          </button>
+      {/* External AI access */}
+      <BentoCard
+        icon="⇄"
+        title="External AI access"
+        blurb="Your own AI client connects to the local MCP endpoint and installs the NSE research skill globally."
+        badge={
+          <span className="text-[10px] px-1.5 py-0.5 font-mono border bg-zinc-800 text-zinc-300 border-zinc-700">
+            {selectedExternalClient.label}
+          </span>
+        }
+        className="col-span-1 md:col-span-2 lg:col-span-4"
+      >
+        <div className="flex flex-col gap-3">
+          <div className="flex flex-wrap items-end gap-3">
+            <div className="flex flex-col gap-1">
+              <label
+                htmlFor="external-ai-client"
+                className="text-[10px] uppercase font-mono tracking-wider text-terminal-amber"
+              >
+                Client
+              </label>
+              <select
+                id="external-ai-client"
+                value={selectedExternalClient.id}
+                onChange={(event) =>
+                  setExternalAiClientId(event.target.value as ExternalAiClientId)
+                }
+                className="bg-black border border-terminal-gray text-white text-xs font-mono px-2 py-1.5 outline-none focus:border-terminal-amber"
+              >
+                {EXTERNAL_AI_CLIENTS.map((client) => (
+                  <option key={client.id} value={client.id}>
+                    {client.label}
+                  </option>
+                ))}
+              </select>
+            </div>
+
+            <button
+              type="button"
+              onClick={() => setShowExternalAiSetup(true)}
+              className="rounded px-3 py-1.5 text-[11px] font-medium bg-[#1a1d23] hover:bg-[#252830] text-zinc-200 border border-[#2d3139] transition"
+            >
+              Re-copy setup prompt
+            </button>
+          </div>
+
+          <dl className="grid grid-cols-1 sm:grid-cols-3 gap-2 text-[10px] font-mono">
+            <div className="rounded border border-[#27272a] bg-black/40 px-3 py-2">
+              <dt className="text-zinc-500 uppercase tracking-wider">MCP server</dt>
+              <dd className={mcpEnabled ? 'text-emerald-400' : 'text-amber-400'}>
+                {mcpEnabled ? `Enabled on port ${effectivePort}` : 'Disabled (ephemeral)'}
+              </dd>
+            </div>
+            <div className="rounded border border-[#27272a] bg-black/40 px-3 py-2">
+              <dt className="text-zinc-500 uppercase tracking-wider">Endpoint</dt>
+              <dd className="text-zinc-300 truncate" title={mcpEndpoint}>
+                {mcpEndpoint}
+              </dd>
+            </div>
+            <div className="rounded border border-[#27272a] bg-black/40 px-3 py-2">
+              <dt className="text-zinc-500 uppercase tracking-wider">Research skill</dt>
+              <dd className="text-zinc-300">
+                {skillCatalogQuery.isLoading
+                  ? 'Checking…'
+                  : researchSkill
+                    ? `nse-stock-research v${researchSkill.version}`
+                    : 'Unavailable'}
+              </dd>
+            </div>
+          </dl>
+
+          <p className="text-[10px] text-white/50 leading-relaxed font-mono">
+            The setup prompt installs the skill into four global folders: ~/.agents/skills,
+            ~/.claude/skills, ~/.copilot/skills, and ~/.gemini/config/skills. Re-running it
+            updates the skill and keeps existing config.
+          </p>
         </div>
       </BentoCard>
 

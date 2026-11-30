@@ -28,9 +28,10 @@ describe('ExternalAiSetupModal', () => {
     const prompt = screen.getByTestId('external-ai-setup-prompt') as HTMLTextAreaElement;
 
     expect(prompt.value).toContain('Claude Code');
-    expect(prompt.value).toContain('claude mcp add --transport http --scope user blm');
+    expect(prompt.value).toContain('claude mcp add --transport http blm-terminal --scope user');
     expect(prompt.value).toContain('health_check');
     expect(prompt.value).toContain('~/.claude/skills/nse-stock-research/');
+    expect(prompt.value).toContain('~/.agents/skills/nse-stock-research/');
     expect(prompt.value).toContain('skills/list');
     expect(prompt.value).toContain('http://127.0.0.1:4747/api/mcp/mcp');
   });
@@ -40,8 +41,9 @@ describe('ExternalAiSetupModal', () => {
     fireEvent.click(screen.getByRole('button', { name: /OpenCode/ }));
 
     const prompt = screen.getByTestId('external-ai-setup-prompt') as HTMLTextAreaElement;
-    expect(prompt.value).toContain('~/.config/opencode/skills/nse-stock-research/');
+    expect(prompt.value).toContain('~/.agents/skills/nse-stock-research/');
     expect(prompt.value).toContain('"type": "remote"');
+    expect(prompt.value).toContain('"oauth": false');
     expect(prompt.value).toContain('http://127.0.0.1:4747/api/skills/catalog/index.json');
   });
 

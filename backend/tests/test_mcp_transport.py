@@ -75,6 +75,10 @@ async def test_initialize_echoes_legacy_version_and_instructions(version):
         assert result["protocolVersion"] == version
         assert isinstance(result.get("instructions"), str)
         assert result["instructions"].strip() != ""
+        # Keep the index short so clients load it into context cheaply.
+        assert len(result["instructions"]) < 512
+        assert "blm_list_skills" in result["instructions"]
+        assert "nse-stock-research" in result["instructions"]
 
 
 async def test_initialize_caps_modern_request_to_legacy():

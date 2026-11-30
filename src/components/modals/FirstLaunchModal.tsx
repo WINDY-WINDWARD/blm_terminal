@@ -6,11 +6,13 @@ import { useQueryClient } from '@tanstack/react-query';
 import {
   advancedScrapingConsentAtom,
   authAtom,
+  externalAiClientIdAtom,
   onboardingCompletedAtom,
   showAiProvidersModalAtom,
   showExternalAiSetupAtom,
   tutorialStatusAtom,
 } from '@/store/terminalStore';
+import { EXTERNAL_AI_CLIENTS } from '@/lib/externalAiClients';
 import {
   acceptEula,
   checkAiStatus,
@@ -67,6 +69,9 @@ export function FirstLaunchModal({ initialStep }: { initialStep?: StepId } = {})
   const [consent, setConsent] = useAtom(advancedScrapingConsentAtom);
   const [showAiProvidersModal, setShowAiProvidersModal] = useAtom(showAiProvidersModalAtom);
   const [, setShowExternalAiSetup] = useAtom(showExternalAiSetupAtom);
+  const [externalAiClientId] = useAtom(externalAiClientIdAtom);
+  const selectedExternalClient =
+    EXTERNAL_AI_CLIENTS.find((client) => client.id === externalAiClientId) ?? EXTERNAL_AI_CLIENTS[0];
   const queryClient = useQueryClient();
 
   const [mounted, setMounted] = useState(false);
@@ -677,20 +682,6 @@ export function FirstLaunchModal({ initialStep }: { initialStep?: StepId } = {})
                 Watch the setup video on YouTube
               </a>
             </div>
-            <div className="rounded bg-[#1a1d23] border border-[#2d3139] p-3">
-              <p className="text-xs text-white font-semibold">Already have your own AI?</p>
-              <p className="text-xs text-terminal-muted leading-relaxed mt-1">
-                Connect Claude Code, Codex, OpenCode, or another MCP client to the terminal and
-                install the NSE stock-research skill globally.
-              </p>
-              <button
-                type="button"
-                onClick={() => setShowExternalAiSetup(true)}
-                className="inline-block mt-2 text-xs font-medium text-terminal-amber hover:text-amber-300 underline"
-              >
-                Connect your own AI
-              </button>
-            </div>
           </div>
         )}
 
@@ -850,27 +841,78 @@ export function FirstLaunchModal({ initialStep }: { initialStep?: StepId } = {})
 
         {step === 'ai' && (
           <div className="space-y-3 text-sm">
-            <p className="text-base text-white font-semibold">AI assistant (optional)</p>
-            <div className="rounded bg-[#1a1d23] p-3 text-xs leading-relaxed text-[#d1d5db] border border-[#2d3139]">
-              Connect an AI account or configure provider routes from the provider manager. You can also skip this step and add providers later.
+            <p className="text-base text-white font-semibold">Choose how the terminal uses AI</p>
+            <p className="text-xs text-terminal-muted leading-relaxed">
+              Pick one now. You can change it later in Settings &gt; Intelligence.
+            </p>
+
+            <div className="grid gap-3 md:grid-cols-2">
+              <div className="rounded border border-amber-700/50 bg-amber-950/20 p-3 flex flex-col gap-2">
+                <p className="text-[10px] uppercase tracking-wider font-mono text-amber-300">
+                  A &middot; Built-in AI (CLIProxy)
+                </p>
+                <p className="text-xs text-[#d1d5db] leading-relaxed">
+                  Run AI inside the terminal through the provider manager. Choose this only with a
+                  permissive provider or an API-key provider.
+                </p>
+                <p className="text-[11px] text-amber-200/90 leading-relaxed">
+                  OAuth subscription routes use unofficial clients. The provider can detect the use
+                  and suspend or permanently ban the account. A ban can also block other services
+                  tied to it, and BLM Terminal cannot recover a banned account.
+                </p>
+                <p className="text-[11px] text-terminal-muted leading-relaxed">
+                  Using a Claude, Codex, or Antigravity subscription? Card B avoids the proxy ban
+                  risk.
+                </p>
+                <div
+                  className={`p-2 text-[11px] border ${aiStatus?.isConfigured ? 'bg-green-900/40 border-green-600 text-green-200' : 'bg-[#1a1d23] border-terminal-border text-terminal-muted'}`}
+                  role="status"
+                >
+                  Status: {aiStatus ? (aiStatus.isConfigured ? 'connected' : 'not configured') : 'checking'}
+                </div>
+                <button
+                  type="button"
+                  onClick={() => setShowAiProvidersModal(true)}
+                  className="mt-auto w-full bg-terminal-amber text-terminal-bg font-bold py-2 px-4 hover:bg-yellow-500 transition-colors text-xs uppercase flex items-center justify-center gap-2"
+                >
+                  OPEN PROVIDER MANAGER &rarr;
+                </button>
+              </div>
+
+              <div className="rounded border border-emerald-800/60 bg-emerald-950/20 p-3 flex flex-col gap-2">
+                <p className="text-[10px] uppercase tracking-wider font-mono text-emerald-300">
+                  B &middot; Use your own AI app
+                </p>
+                <p className="text-xs text-[#d1d5db] leading-relaxed">
+                  Recommended for subscriptions. Connect Claude Code, Codex, Antigravity, OpenCode,
+                  Copilot, Cursor, or another MCP client. No proxy and no shared account.
+                </p>
+                <p className="text-[11px] text-terminal-muted leading-relaxed">
+                  Selected client: <span className="text-white font-semibold">{selectedExternalClient.label}</span>.
+                  The NSE research skill installs globally for that client.
+                </p>
+                <ul className="text-[11px] text-terminal-muted space-y-1 leading-relaxed">
+                  <li>&#9744; Server added to the client config as <span className="font-mono">blm-terminal</span></li>
+                  <li>&#9744; <span className="font-mono">health_check</span> passes</li>
+                  <li>&#9744; Skill installed in all four global folders</li>
+                  <li>&#9744; Smoke test answers from live NSE data</li>
+                </ul>
+                <p className="text-[10px] text-terminal-muted/80 leading-relaxed">
+                  Privacy: your AI provider sees the data it researches. The terminal sends nothing
+                  to any provider.
+                </p>
+                <button
+                  type="button"
+                  onClick={() => setShowExternalAiSetup(true)}
+                  className="mt-auto w-full bg-emerald-700 hover:bg-emerald-600 text-white font-bold py-2 px-4 transition-colors text-xs uppercase flex items-center justify-center gap-2"
+                >
+                  CONNECT YOUR OWN AI &rarr;
+                </button>
+              </div>
             </div>
-            <div
-              className={`p-2 text-xs border ${aiStatus?.isConfigured ? 'bg-green-900/40 border-green-600 text-green-200' : 'bg-[#1a1d23] border-terminal-border text-terminal-muted'}`}
-              role="status"
-            >
-              Status: {aiStatus ? (aiStatus.isConfigured ? 'connected' : 'not configured') : 'checking'}
-            </div>
-            <button
-              type="button"
-              onClick={() => setShowAiProvidersModal(true)}
-              className="w-full bg-terminal-amber text-terminal-bg font-bold py-2 px-4 hover:bg-yellow-500 transition-colors text-sm uppercase flex items-center justify-center gap-2 shadow-[0_0_10px_rgba(245,158,11,0.2)]"
-            >
-              OPEN PROVIDER MANAGER →
-            </button>
+
             {aiMsg && (
-              <div
-                className="p-2 border border-terminal-border bg-[#1a1d23] text-terminal-muted text-xs"
-              >
+              <div className="p-2 border border-terminal-border bg-[#1a1d23] text-terminal-muted text-xs">
                 {aiMsg}
               </div>
             )}

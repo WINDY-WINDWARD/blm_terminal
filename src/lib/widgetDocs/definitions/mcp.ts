@@ -44,21 +44,47 @@ export const mcpDoc: WidgetDoc = {
       items: [
         {
           name: 'Claude Code',
-          desc: 'claude mcp add --transport http blm http://127.0.0.1:4747/api/mcp/mcp',
+          desc: 'claude mcp add --transport http blm-terminal --scope user http://127.0.0.1:4747/api/mcp/mcp',
         },
         {
           name: 'Codex (~/.codex/config.toml)',
-          desc: '[mcp_servers.blm]\nurl = "http://127.0.0.1:4747/api/mcp/mcp"',
+          desc: '[mcp_servers.blm-terminal]\nurl = "http://127.0.0.1:4747/api/mcp/mcp"\nstartup_timeout_sec = 30\ntool_timeout_sec = 120',
         },
         {
           name: 'Antigravity (mcp_config.json)',
-          desc: '{"mcpServers":{"blm":{"serverUrl":"http://127.0.0.1:4747/api/mcp/mcp"}}}',
+          desc: '{"mcpServers":{"blm-terminal":{"serverUrl":"http://127.0.0.1:4747/api/mcp/mcp","timeoutSeconds":600}}}',
+        },
+        {
+          name: 'More clients',
+          desc: 'Open Settings > Intelligence > External AI access to pick a client and copy the full setup prompt. It covers Claude Code, Codex, Antigravity, Gemini CLI, OpenCode, Claude Desktop, Cursor, VS Code/Copilot, and Devin.',
+        },
+      ] as DocField[],
+    },
+    {
+      heading: 'Skills',
+      body: 'The nse-stock-research skill teaches a client how to research NSE stocks with these tools. Four delivery paths use one source.',
+      items: [
+        {
+          name: 'Native extension',
+          desc: 'Protocol 2026-07-28 clients call skills/list and skills/get, then read skill:// resources.',
+        },
+        {
+          name: 'Universal MCP',
+          desc: 'Every client can call blm_list_skills and blm_get_skill, or read the skill:// resources directly.',
+        },
+        {
+          name: 'Global file install',
+          desc: 'The setup prompt writes the skill to ~/.agents/skills, ~/.claude/skills, ~/.copilot/skills, and ~/.gemini/config/skills.',
+        },
+        {
+          name: 'HTTP catalog',
+          desc: 'GET /api/skills/catalog/index.json lists every skill and version. OpenCode can refresh from it.',
         },
       ] as DocField[],
     },
     {
       heading: 'Tools',
-      body: 'The server provides 69 tools. Send a tools/list request to enumerate all registered tools.',
+      body: 'The server provides 71 tools: 69 domain tools plus blm_list_skills and blm_get_skill. Send a tools/list request to enumerate all registered tools.',
       items: [
         {
           name: 'Health & Status',
