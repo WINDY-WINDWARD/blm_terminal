@@ -1,7 +1,7 @@
 /**
  * External AI client matrix and setup-prompt generator.
  *
- * BLM Terminal serves its research skills and 69 live NSE tools over a
+ * BLM Terminal serves its research skills and 71 MCP tools over a
  * Streamable HTTP MCP endpoint at `http://127.0.0.1:<port>/api/mcp/mcp`.
  * This module describes how each supported client connects to that endpoint
  * and builds the copy-paste prompt the user gives their own AI agent.

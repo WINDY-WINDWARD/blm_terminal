@@ -254,7 +254,7 @@ Clients without a global skill folder use `blm_get_skill` at runtime. The genera
 
 ## 6. Tools & Capabilities
 
-The server registers 69 tools. Call `tools/list` to inspect the full tool schemas.
+The server registers 71 tools (69 market tools plus `blm_list_skills` and `blm_get_skill`). Call `tools/list` to inspect the full tool schemas.
 
 Every tool carries MCP annotations. Read tools set `readOnlyHint: true`. Write tools set `readOnlyHint: false`. The destructive writes (`remove_watchlist_item`, `bulk_replace_watchlist`, `update_position_leg`, `delete_position_leg`, `delete_position`) also set `destructiveHint: true`, so clients ask before they run.
 

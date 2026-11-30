@@ -167,7 +167,7 @@ export function ExternalAiSetupModal({ isOpen, onClose }: ExternalAiSetupModalPr
               </div>
               <p className="text-[11px] text-zinc-300 leading-relaxed">
                 Your client connects directly to the local MCP endpoint. No OAuth, no shared
-                account, and no provider ban risk. All 69 terminal tools stay available, and the
+                account, and no provider ban risk. All 71 terminal tools stay available, and the
                 NSE research skill installs globally for that client.
               </p>
               <p className="text-[10px] font-mono text-emerald-400/80 mt-1">
