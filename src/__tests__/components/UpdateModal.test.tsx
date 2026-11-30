@@ -36,6 +36,7 @@ function installElectronMock(overrides: Partial<ElectronAPI> = {}) {
   let emit: ((msg: { status: string; data?: unknown }) => void) | null = null;
   const api: ElectronAPI = {
     getAppVersion: vi.fn(async () => '2026.10.9'),
+    detectAiClients: vi.fn(async () => []),
     getUpdaterState: vi.fn(async () => idleState()),
     checkForUpdates: vi.fn(async () => idleState()),
     downloadUpdate: vi.fn(async () => ({ ok: true, state: idleState() })),

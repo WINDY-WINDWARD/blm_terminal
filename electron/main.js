@@ -1109,6 +1109,32 @@ async function startApp() {
     }
 
     ipcMain.handle('get-app-version', () => app.getVersion());
+    ipcMain.handle('detect-ai-clients', () => {
+      // Detect installed AI clients by their home-directory config folders.
+      // Read-only: this never creates or changes a file.
+      const home = app.getPath('home');
+      const appData = app.getPath('appData');
+      const candidates = {
+        'claude-code': path.join(home, '.claude'),
+        codex: path.join(home, '.codex'),
+        'gemini-cli': path.join(home, '.gemini'),
+        antigravity: path.join(home, '.gemini', 'config'),
+        opencode: path.join(home, '.config', 'opencode'),
+        cursor: path.join(home, '.cursor'),
+        copilot: path.join(home, '.copilot'),
+        devin: path.join(appData, 'devin'),
+        'claude-desktop': path.join(appData, 'Claude'),
+      };
+      return Object.entries(candidates)
+        .filter(([, dir]) => {
+          try {
+            return fs.existsSync(dir);
+          } catch {
+            return false;
+          }
+        })
+        .map(([id]) => id);
+    });
     ipcMain.handle('get-updater-state', () => updater.getState());
     ipcMain.handle('dismiss-pending-install', () => {
       updater.dismissPendingInstall();

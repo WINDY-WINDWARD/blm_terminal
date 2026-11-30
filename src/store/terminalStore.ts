@@ -25,6 +25,7 @@ declare global {
   interface Window {
     electronAPI?: {
       getAppVersion: () => Promise<string>;
+      detectAiClients?: () => Promise<string[]>;
       checkForUpdates: () => Promise<unknown>;
       downloadUpdate: () => Promise<unknown>;
       installUpdate: () => Promise<unknown>;

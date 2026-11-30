@@ -15,6 +15,8 @@ export interface UpdaterStateSnapshot {
 
 export interface ElectronAPI {
   getAppVersion: () => Promise<string>;
+  /** Detects installed AI clients by their home-directory config folders. */
+  detectAiClients: () => Promise<string[]>;
   checkForUpdates: () => Promise<UpdaterStateSnapshot>;
   downloadUpdate: () => Promise<{ ok: boolean; state: UpdaterStateSnapshot }>;
   installUpdate: () => Promise<{ ok: boolean; state?: UpdaterStateSnapshot }>;

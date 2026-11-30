@@ -2,6 +2,7 @@
 
 import React, { useCallback, useEffect, useRef, useState } from 'react';
 import { useAtom } from 'jotai';
+import { useQuery } from '@tanstack/react-query';
 import { Check, Copy, Server, ShieldAlert, Sparkles, X } from 'lucide-react';
 import {
   DEFAULT_MCP_PORT,
@@ -46,6 +47,18 @@ export function ExternalAiSetupModal({ isOpen, onClose }: ExternalAiSetupModalPr
   const [, setShowAiProvidersModal] = useAtom(showAiProvidersModalAtom);
   const [copyState, setCopyState] = useState<'idle' | 'copied' | 'error'>('idle');
   const copyTimer = useRef<number | null>(null);
+
+  const detectionQuery = useQuery({
+    queryKey: ['detected-ai-clients'],
+    queryFn: async () => {
+      const api = window.electronAPI;
+      if (!api?.detectAiClients) return [] as string[];
+      return api.detectAiClients();
+    },
+    enabled: isOpen,
+    staleTime: Infinity,
+  });
+  const detectedClientIds = new Set(detectionQuery.data ?? []);
 
   const handleClose = useCallback(() => onClose(), [onClose]);
   useModalFocusTrap({
@@ -202,6 +215,14 @@ export function ExternalAiSetupModal({ isOpen, onClose }: ExternalAiSetupModalPr
             <div className="text-[10px] uppercase font-mono tracking-wider text-terminal-amber mb-2">
               Choose your client
             </div>
+            {detectedClientIds.size > 0 && (
+              <p className="text-[10px] text-terminal-muted mb-2">
+                Detected on this machine:{' '}
+                {EXTERNAL_AI_CLIENTS.filter((client) => detectedClientIds.has(client.id))
+                  .map((client) => client.label)
+                  .join(', ')}
+              </p>
+            )}
             <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-3 gap-2">
               {EXTERNAL_AI_CLIENTS.map((client) => {
                 const active = client.id === selected.id;
@@ -222,8 +243,15 @@ export function ExternalAiSetupModal({ isOpen, onClose }: ExternalAiSetupModalPr
                       <span className="font-mono text-xs font-semibold text-white truncate">
                         {client.label}
                       </span>
-                      <span className="text-[9px] font-mono px-1 py-0.5 rounded bg-zinc-800 text-zinc-400 shrink-0">
-                        {KIND_LABEL[client.kind]}
+                      <span className="flex items-center gap-1 shrink-0">
+                        {detectedClientIds.has(client.id) && (
+                          <span className="text-[9px] font-mono px-1 py-0.5 rounded bg-emerald-950 text-emerald-400 border border-emerald-800">
+                            DETECTED
+                          </span>
+                        )}
+                        <span className="text-[9px] font-mono px-1 py-0.5 rounded bg-zinc-800 text-zinc-400">
+                          {KIND_LABEL[client.kind]}
+                        </span>
                       </span>
                     </div>
                     <p className="text-[10px] mt-1 leading-snug text-zinc-500">{client.tagline}</p>
