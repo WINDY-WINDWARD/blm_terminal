@@ -7,7 +7,7 @@ import type { RouteModelCatalogResponse, RouteModelCatalogEntry } from '@/types/
 import { RouteModelSelect } from '@/components/ai/RouteModelSelect';
 import { cn } from '@/lib/utils';
 import { REASONING_LABELS, REASONING_LEVELS } from '@/lib/reasoningLevels';
-import { mcpServerEnabledAtom, mcpServerPortAtom, showAiDisclaimerAtom } from '@/store/terminalStore';
+import { mcpServerEnabledAtom, mcpServerPortAtom, showAiDisclaimerAtom, showExternalAiSetupAtom } from '@/store/terminalStore';
 import { BentoCard } from './BentoCard';
 import { CliproxyCoreCard } from './CliproxyCoreCard';
 import type { BrowserProvision } from './types';
@@ -71,6 +71,7 @@ export function IntelligenceTab({
 }: IntelligenceTabProps) {
   const [mcpEnabled, setMcpEnabled] = useAtom(mcpServerEnabledAtom);
   const [mcpPort, setMcpPort] = useAtom(mcpServerPortAtom);
+  const [, setShowExternalAiSetup] = useAtom(showExternalAiSetupAtom);
   const [showAiDisclaimer, setShowAiDisclaimer] = useAtom(showAiDisclaimerAtom);
   const [portInput, setPortInput] = React.useState<string>(String(mcpPort));
   const [portError, setPortError] = React.useState<string | null>(null);
@@ -460,6 +461,14 @@ export function IntelligenceTab({
           <p className="text-[10px] text-white/60 leading-relaxed font-mono">
             Fixed IP:PORT required for external MCP clients (Claude Code, Codex, Antigravity). Requires app restart to take effect.
           </p>
+
+          <button
+            type="button"
+            onClick={() => setShowExternalAiSetup(true)}
+            className="self-start mt-1 rounded px-3 py-1.5 text-[11px] font-medium bg-[#1a1d23] hover:bg-[#252830] text-zinc-200 border border-[#2d3139] transition"
+          >
+            Connect your own AI client
+          </button>
         </div>
       </BentoCard>
 

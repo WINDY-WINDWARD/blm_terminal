@@ -4,6 +4,7 @@ import type { FundsData } from '@/lib/openalgo';
 import type { NewsArticle } from '@/lib/newsSocket';
 import type { ActiveIndicator } from '@/lib/indicators/types';
 import type { WidgetTourRequest } from '@/lib/widgetTours/types';
+import type { ExternalAiClientId } from '@/lib/externalAiClients';
 import { DEFAULT_MOVERS_COLUMN_ORDER } from '@/lib/moversColumns';
 
 /** Live tick data shape — LTP-centric, populated by marketWs SymbolData */
@@ -410,6 +411,15 @@ export const showAiDisclaimerAtom = atomWithStorage<boolean>('terminal.showAiDis
 /** Fixed port opt-in for external MCP clients (Claude Code, Codex, Antigravity) */
 export const mcpServerEnabledAtom = atomWithStorage<boolean>('terminal.mcpServerEnabled', false);
 export const mcpServerPortAtom = atomWithStorage<number>('terminal.mcpServerPort', 4747);
+
+/** Open the bring-your-own-AI setup modal (external MCP clients). */
+export const showExternalAiSetupAtom = atom<boolean>(false);
+
+/** Last external AI client picked in the setup modal. */
+export const externalAiClientIdAtom = atomWithStorage<ExternalAiClientId>(
+  'terminal.externalAiClientId',
+  'claude-code'
+);
 
 // ─── Ticker Bar ──────────────────────────────────────────────────────────────
 

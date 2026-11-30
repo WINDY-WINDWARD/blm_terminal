@@ -10,6 +10,7 @@ import { UpdateModal } from "@/components/UpdateModal";
 import { AdvancedScrapingModal } from "@/components/modals/AdvancedScrapingModal";
 import { FirstLaunchModal } from "@/components/modals/FirstLaunchModal";
 import { AiProvidersModalHost } from "@/components/modals/AiProvidersModalHost";
+import { ExternalAiSetupModalHost } from "@/components/modals/ExternalAiSetupModalHost";
 import { TourGuide } from "@/components/tutorial/TourGuide";
 
 const jetBrainsMono = { variable: "font-mono" };
@@ -35,6 +36,7 @@ export default function RootLayout({
           <AdvancedScrapingModal />
           <FirstLaunchModal />
           <AiProvidersModalHost />
+          <ExternalAiSetupModalHost />
           <TourGuide />
         </Providers>
       </body>

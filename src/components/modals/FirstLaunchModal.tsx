@@ -8,6 +8,7 @@ import {
   authAtom,
   onboardingCompletedAtom,
   showAiProvidersModalAtom,
+  showExternalAiSetupAtom,
   tutorialStatusAtom,
 } from '@/store/terminalStore';
 import {
@@ -65,6 +66,7 @@ export function FirstLaunchModal({ initialStep }: { initialStep?: StepId } = {})
   const [auth, setAuth] = useAtom(authAtom);
   const [consent, setConsent] = useAtom(advancedScrapingConsentAtom);
   const [showAiProvidersModal, setShowAiProvidersModal] = useAtom(showAiProvidersModalAtom);
+  const [, setShowExternalAiSetup] = useAtom(showExternalAiSetupAtom);
   const queryClient = useQueryClient();
 
   const [mounted, setMounted] = useState(false);
@@ -674,6 +676,20 @@ export function FirstLaunchModal({ initialStep }: { initialStep?: StepId } = {})
               >
                 Watch the setup video on YouTube
               </a>
+            </div>
+            <div className="rounded bg-[#1a1d23] border border-[#2d3139] p-3">
+              <p className="text-xs text-white font-semibold">Already have your own AI?</p>
+              <p className="text-xs text-terminal-muted leading-relaxed mt-1">
+                Connect Claude Code, Codex, OpenCode, or another MCP client to the terminal and
+                install the NSE stock-research skill globally.
+              </p>
+              <button
+                type="button"
+                onClick={() => setShowExternalAiSetup(true)}
+                className="inline-block mt-2 text-xs font-medium text-terminal-amber hover:text-amber-300 underline"
+              >
+                Connect your own AI
+              </button>
             </div>
           </div>
         )}
