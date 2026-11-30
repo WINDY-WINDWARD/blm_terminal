@@ -46,6 +46,7 @@ rm -rf build dist
     --add-data "alembic:alembic" \
     --add-data "alembic.ini:." \
     --add-data "app/assets:app/assets" \
+    --add-data "app/skills:app/skills" \
     --hidden-import "aiosqlite" \
     --hidden-import "sqlalchemy.dialects.sqlite" \
     --hidden-import "newspaper" \

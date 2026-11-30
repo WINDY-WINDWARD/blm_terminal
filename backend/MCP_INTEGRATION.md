@@ -1,6 +1,6 @@
 # MCP Server Integration Guide
 
-The BLM Analytics backend provides an embedded Model Context Protocol (MCP) server. External AI agents can connect over Streamable HTTP to query market data, fundamentals, filings, watchlists, positions, and analytics.
+The BLM Analytics backend provides an embedded Model Context Protocol (MCP) server. External AI agents can connect over Streamable HTTP to query market data, fundamentals, filings, watchlists, positions, and analytics. The same server delivers the shipped NSE research skill, so a connected client can install it and use it in every session.
 
 ---
 
@@ -11,7 +11,8 @@ The server uses the Streamable HTTP transport in stateless mode with direct JSON
 - **Development endpoint**: `http://127.0.0.1:4455/api/mcp/mcp`
 - **Desktop endpoint**: `http://127.0.0.1:4747/api/mcp/mcp` (once enabled)
 - **Binding**: Loopback only (`127.0.0.1`).
-- **Authentication**: No authentication token is required. The launch-token guard exempts `/api/mcp`.
+- **Authentication**: No authentication token is required. The launch-token guard exempts `/api/mcp` and `/api/skills/`.
+- **Research skills**: Served as MCP tools, `skill://` resources, a prompt, and the native skills extension (protocol `2026-07-28`). The HTTP fallback lives under `/api/skills`.
 
 ---
 
@@ -62,6 +63,15 @@ Clients must send the following headers:
 - `Content-Type: application/json`
 - `Accept: application/json, text/event-stream`
 
+### Protocol Eras
+
+The server supports both MCP protocol eras:
+
+- **Legacy handshake**: `initialize` negotiates up to `2025-11-25`. Most clients start here and work with the tools, resources, and prompts.
+- **Modern handshake**: `server/discover` negotiates `2026-07-28`. A modern request must carry the `MCP-Protocol-Version: 2026-07-28` and `Mcp-Method: <method>` headers, and `params._meta` must contain `io.modelcontextprotocol/protocolVersion` and `io.modelcontextprotocol/clientCapabilities`. Without the headers the request falls back to legacy dispatch and unknown methods return `-32601`.
+
+Clients that support protocol auto-negotiation send these headers for you. The native skills extension is only reachable on the modern era.
+
 ### Example Request (`tools/list`)
 
 ```bash
@@ -103,12 +113,18 @@ If you changed the port from `4747`, replace `4747` with your configured port.
 Run this command in your terminal:
 
 ```bash
-claude mcp add --transport http blm http://127.0.0.1:4747/api/mcp/mcp
+claude mcp add --transport http --scope user blm http://127.0.0.1:4747/api/mcp/mcp
 ```
 
 ### Codex
 
-Add this configuration to `~/.codex/config.toml`:
+Run:
+
+```bash
+codex mcp add blm --url http://127.0.0.1:4747/api/mcp/mcp
+```
+
+Or add this configuration to `~/.codex/config.toml`:
 
 ```toml
 [mcp_servers.blm]
@@ -129,11 +145,124 @@ Add this configuration to `mcp_config.json`:
 }
 ```
 
+### Gemini CLI
+
+```bash
+gemini mcp add --transport http --scope user blm http://127.0.0.1:4747/api/mcp/mcp
+```
+
+### OpenCode
+
+Add this to `~/.config/opencode/opencode.json`:
+
+```json
+{
+  "$schema": "https://opencode.ai/config.json",
+  "mcp": {
+    "blm": {
+      "type": "remote",
+      "url": "http://127.0.0.1:4747/api/mcp/mcp",
+      "enabled": true
+    }
+  }
+}
+```
+
+OpenCode can also read the live skill catalog at `http://127.0.0.1:4747/api/skills/catalog/index.json`.
+
+### Claude Desktop
+
+Claude Desktop speaks stdio. Bridge it to the local endpoint with `mcp-remote` in `claude_desktop_config.json`:
+
+```json
+{
+  "mcpServers": {
+    "blm": {
+      "command": "npx",
+      "args": ["-y", "mcp-remote", "http://127.0.0.1:4747/api/mcp/mcp"]
+    }
+  }
+}
+```
+
+Windows path: `%APPDATA%\Claude\claude_desktop_config.json`. macOS path: `~/Library/Application Support/Claude/claude_desktop_config.json`.
+
+### Cursor
+
+Add this to `~/.cursor/mcp.json`:
+
+```json
+{
+  "mcpServers": {
+    "blm": { "url": "http://127.0.0.1:4747/api/mcp/mcp" }
+  }
+}
+```
+
+### Cline
+
+Add this to the Cline MCP settings (`cline_mcp_settings.json`):
+
+```json
+{
+  "mcpServers": {
+    "blm": {
+      "type": "streamableHttp",
+      "url": "http://127.0.0.1:4747/api/mcp/mcp",
+      "disabled": false
+    }
+  }
+}
+```
+
+### Windsurf
+
+Add this to `~/.codeium/windsurf/mcp_config.json`:
+
+```json
+{
+  "mcpServers": {
+    "blm": { "serverUrl": "http://127.0.0.1:4747/api/mcp/mcp" }
+  }
+}
+```
+
+The desktop app can generate the exact prompt for any of these clients. Open **Settings > Intelligence > Local MCP Server > Connect your own AI client**, pick the client, and copy the prompt.
+
 ---
 
-## 5. Tools & Capabilities
+## 5. Skills over MCP
+
+The backend ships the `nse-stock-research` skill. It carries the NSE research workflow, the tool catalog, and reference files under `backend/app/skills/nse-stock-research/`.
+
+Clients can load the skill through four layers:
+
+1. **Native skills extension**: The server advertises `io.modelcontextprotocol/skills` and implements `skills/list` and `skills/get` on protocol `2026-07-28`. Each skill entry carries its URI, portable frontmatter, and a resource manifest with sha256 digests. Files are read through `resources/read` on `skill://` URIs.
+2. **Universal MCP tools**: `blm_list_skills` returns every skill manifest. `blm_get_skill` takes a skill name and an optional file path. The `nse-stock-research` prompt returns the skill body directly.
+3. **Resources**: Each skill file is a `skill://<name>/<path>` resource, including the generated `references/tool-catalog.md`.
+4. **HTTP catalog**: `GET /api/skills/{name}/download` returns a zip of the folder (`?file=<relative-path>` returns one file). `GET /api/skills/catalog/index.json` lists the catalog. `GET /api/skills/catalog/{name}/{path}` returns one file.
+
+Global file install folders:
+
+- Claude Code: `~/.claude/skills/<name>/SKILL.md`
+- Codex: `~/.codex/skills/<name>/SKILL.md`
+- OpenCode: `~/.config/opencode/skills/<name>/SKILL.md`
+
+Clients without a global skill folder use `blm_get_skill` at runtime. The generated setup prompt in the desktop app handles all four layers for the selected client.
+
+---
+
+## 6. Tools & Capabilities
 
 The server registers 69 tools. Call `tools/list` to inspect the full tool schemas.
+
+Every tool carries MCP annotations. Read tools set `readOnlyHint: true`. Write tools set `readOnlyHint: false`. The destructive writes (`remove_watchlist_item`, `bulk_replace_watchlist`, `update_position_leg`, `delete_position_leg`, `delete_position`) also set `destructiveHint: true`, so clients ask before they run.
+
+Large results are paged:
+
+- `list_stock_universe` accepts `limit` (1-2000, default 200) and `fields`.
+- `search_stock_universe` accepts `limit` (1-500, default 100) and `fields`.
+- `company_fdm` accepts `sections` to fetch only the sections you need.
 
 The tools cover five functional categories:
 1. **Health & Status**: Verify backend connectivity and system health.
@@ -144,7 +273,7 @@ The tools cover five functional categories:
 
 ---
 
-## 6. Implementation Details & Lifespan Architecture
+## 7. Implementation Details & Lifespan Architecture
 
 The backend uses the official MCP Python SDK (`mcp>=2,<3`). It instantiates the `MCPServer` class in `app/mcp_server.py`.
 
@@ -159,28 +288,26 @@ This workaround uses a private SDK API (`_lowlevel_server._session_manager`).
 
 ### Testing
 
-The test suite in `backend/tests/test_mcp.py` covers this private API integration and verifies tool discovery.
+The MCP transport, annotations, skill tools, and native extension have in-process tests. They need no server and no NSE calls:
 
-Before running the test suite, start the server on port 4455:
+- `tests/test_mcp_transport.py` — dual-era handshake, unknown method, GET stream.
+- `tests/test_mcp_annotations.py` — read, write, and destructive hints in `tools/list`.
+- `tests/test_mcp_skills_layer.py` — skill tools, `skill://` resources, prompt.
+- `tests/test_mcp_skills_extension.py` — `skills/list` and `skills/get` on the modern era.
+- `tests/test_skills.py` — skill service, HTTP endpoints, token-guard wiring.
 
-```bash
-uvicorn main:app --port 4455
-```
-
-Then run pytest from the backend directory:
-
-```bash
-pytest tests/test_mcp.py
-```
-
-To run only non-NSE tests:
+Run them from `backend/`:
 
 ```bash
-pytest -m "not slow" tests/test_mcp.py
+pytest tests/test_mcp_transport.py tests/test_mcp_annotations.py tests/test_mcp_skills_layer.py tests/test_mcp_skills_extension.py tests/test_skills.py
 ```
+
+`tests/test_mcp.py` remains the live-server integration suite. Start `uvicorn main:app --port 4455` before running it.
 
 ---
 
-## 7. History
+## 8. History
 
 The backend previously used a stdio transport (`run_mcp_stdio.py`) and a Claude Desktop extension bundle (`blm-mcp-bundle`). Both were removed intentionally in commit `10b22408` during desktop app conversion. Modern clients support direct Streamable HTTP connections, and the HTTP mount was restored to provide native loopback connectivity.
+
+The research-skill layer was added later: the `nse-stock-research` asset, the `/api/skills` HTTP endpoints, the universal MCP tools/resources/prompt, and the native `io.modelcontextprotocol/skills` extension. The PyInstaller build scripts bundle `app/skills` so the frozen executable serves the same skill files.
