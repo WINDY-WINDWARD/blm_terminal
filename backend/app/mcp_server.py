@@ -900,29 +900,51 @@ async def run_tql_screener(
 # ---------------------------------------------------------------------------
 
 
+def _universe_row(rec: StockUniverseModel, fields: list[str] | None = None) -> dict[str, Any]:
+    """Build a stock-universe row, optionally trimmed to the requested columns."""
+    row = {
+        "symbol": rec.symbol,
+        "companyName": rec.company_name,
+        "segment": rec.segment,
+        "industry": rec.industry,
+        "sectorPE": rec.sector_pe,
+        "symbolPE": rec.symbol_pe,
+        "industryInfo": rec.industry_info or {},
+        "lastUpdateTime": rec.last_update_time,
+        "screenerTradesId": rec.screener_trades_id,
+        "marketCapCr": rec.market_cap_cr,
+    }
+    if fields:
+        return {k: v for k, v in row.items() if k in fields}
+    return row
+
+
 @mcp.tool()
-async def list_stock_universe() -> dict[str, Any]:
-    """List all tracked NSE stocks with symbol, company name, sector, industry, and PE data."""
+async def list_stock_universe(
+    limit: int = 200,
+    fields: list[str] | None = None,
+) -> dict[str, Any]:
+    """List tracked NSE stocks with symbol, company name, sector, industry, and PE data.
+
+    Args:
+        limit: Maximum rows to return (1-2000, default 200). The full universe is
+            ~2000 stocks. Raise only when needed; prefer fields to trim columns.
+        fields: Optional subset of columns (e.g. ["symbol", "companyName"]). Omit
+            for all columns. Use to keep the response small.
+
+    Returns {"data": [...], "count": <rows returned>, "limit": <cap>}. If count
+    equals limit, more rows may exist — narrow with search_stock_universe or raise limit.
+    """
+    if limit < 1 or limit > 2000:
+        raise ValueError("limit must be between 1 and 2000")
     async with AsyncSessionLocal() as db:
-        q = select(StockUniverseModel).order_by(StockUniverseModel.symbol)
+        q = select(StockUniverseModel).order_by(StockUniverseModel.symbol).limit(limit)
         res = await db.execute(q)
         rows = res.scalars().all()
         return {
-            "data": [
-                {
-                    "symbol": r.symbol,
-                    "companyName": r.company_name,
-                    "segment": r.segment,
-                    "industry": r.industry,
-                    "sectorPE": r.sector_pe,
-                    "symbolPE": r.symbol_pe,
-                    "industryInfo": r.industry_info or {},
-                    "lastUpdateTime": r.last_update_time,
-                    "screenerTradesId": r.screener_trades_id,
-                    "marketCapCr": r.market_cap_cr,
-                }
-                for r in rows
-            ]
+            "data": [_universe_row(r, fields) for r in rows],
+            "count": len(rows),
+            "limit": limit,
         }
 
 
@@ -930,6 +952,7 @@ async def list_stock_universe() -> dict[str, Any]:
 async def get_stock_universe(
     symbol: str | None = None,
     symbols: list[str] | None = None,
+    fields: list[str] | None = None,
 ) -> dict[str, Any]:
     """Look up NSE stock universe metadata by symbol — prefer company_fdm for deeper research.
 
@@ -938,6 +961,7 @@ async def get_stock_universe(
             Mutually exclusive with symbols.
         symbols: List of NSE ticker symbols for a bulk lookup (e.g. ["RELIANCE", "TCS"]).
             Mutually exclusive with symbol. Issues a single IN query for efficiency.
+        fields: Optional subset of columns (e.g. ["symbol", "companyName"]). Omit for all.
 
     In bulk mode returns a dict keyed by symbol. Symbols not found in the
     stock universe return {"error": "Symbol '<SYM>' not found in stock universe"}.
@@ -947,34 +971,20 @@ async def get_stock_universe(
     if symbol is not None and symbols is not None:
         raise ValueError("Provide either 'symbol' or 'symbols', not both")
 
-    def _row_to_dict(rec: StockUniverseModel) -> dict[str, Any]:
-        return {
-            "symbol": rec.symbol,
-            "companyName": rec.company_name,
-            "segment": rec.segment,
-            "industry": rec.industry,
-            "sectorPE": rec.sector_pe,
-            "symbolPE": rec.symbol_pe,
-            "industryInfo": rec.industry_info or {},
-            "lastUpdateTime": rec.last_update_time,
-            "screenerTradesId": rec.screener_trades_id,
-            "marketCapCr": rec.market_cap_cr,
-        }
-
     if symbol is not None:
         sym = symbol.upper().strip()
         async with AsyncSessionLocal() as db:
             rec = await db.get(StockUniverseModel, sym)
             if rec is None:
                 raise ValueError(f"Symbol '{sym}' not found in stock universe")
-            return _row_to_dict(rec)
+            return _universe_row(rec, fields)
 
     # Bulk: single IN query
     sym_list = [s.upper().strip() for s in symbols]
     async with AsyncSessionLocal() as db:
         stmt = select(StockUniverseModel).where(StockUniverseModel.symbol.in_(sym_list))
         res = await db.execute(stmt)
-        found = {r.symbol: _row_to_dict(r) for r in res.scalars().all()}
+        found = {r.symbol: _universe_row(r, fields) for r in res.scalars().all()}
     return {
         sym: found.get(sym, {"error": f"Symbol '{sym}' not found in stock universe"})
         for sym in sym_list
@@ -982,13 +992,26 @@ async def get_stock_universe(
 
 
 @mcp.tool()
-async def search_stock_universe(prefix: str) -> dict[str, Any]:
+async def search_stock_universe(
+    prefix: str,
+    limit: int = 100,
+    fields: list[str] | None = None,
+) -> dict[str, Any]:
     """Search tracked NSE stocks by symbol or company name prefix.
+
+    Results are capped by ``limit`` (default 100) so a broad prefix does not
+    flood the context window. Use ``fields`` to return only the columns you need.
 
     Args:
         prefix: Leading characters of a symbol or company name (e.g. "HDFC", "Tata").
+        limit: Maximum matches to return, 1-500 (default 100).
+        fields: Optional field names to keep (symbol, companyName, segment,
+            industry, sectorPE, symbolPE, industryInfo, lastUpdateTime,
+            screenerTradesId, marketCapCr). Omit for all fields.
     """
     prefix = prefix.strip()
+    if limit < 1 or limit > 500:
+        raise ValueError("limit must be between 1 and 500")
     async with AsyncSessionLocal() as db:
         q = (
             select(StockUniverseModel)
@@ -997,25 +1020,14 @@ async def search_stock_universe(prefix: str) -> dict[str, Any]:
                 | StockUniverseModel.company_name.ilike(f"{prefix}%")
             )
             .order_by(StockUniverseModel.symbol)
+            .limit(limit)
         )
         res = await db.execute(q)
         rows = res.scalars().all()
         return {
-            "data": [
-                {
-                    "symbol": r.symbol,
-                    "companyName": r.company_name,
-                    "segment": r.segment,
-                    "industry": r.industry,
-                    "sectorPE": r.sector_pe,
-                    "symbolPE": r.symbol_pe,
-                    "industryInfo": r.industry_info or {},
-                    "lastUpdateTime": r.last_update_time,
-                    "screenerTradesId": r.screener_trades_id,
-                    "marketCapCr": r.market_cap_cr,
-                }
-                for r in rows
-            ]
+            "data": [_universe_row(r, fields) for r in rows],
+            "count": len(rows),
+            "limit": limit,
         }
 
 
@@ -2555,4 +2567,49 @@ async def get_pdf_outline(document_id: int) -> dict[str, Any]:
     except Exception as exc:  # noqa: BLE001
         logger.exception("get_pdf_outline failed")
         return {"error": str(exc)}
+
+
+# ---------------------------------------------------------------------------
+# Tool annotations (read-only / destructive hints for external MCP clients)
+# ---------------------------------------------------------------------------
+# Applied after every tool is registered (static + dynamic iinvest) so each
+# carries hints without editing 69 decorators. External clients use these to
+# auto-approve read-only tools and prompt before destructive writes.
+
+_DESTRUCTIVE_WRITE_TOOLS = frozenset({
+    "remove_watchlist_item",
+    "bulk_replace_watchlist",
+    "update_position_leg",
+    "delete_position_leg",
+    "delete_position",
+})
+
+_ADDITIVE_WRITE_TOOLS = frozenset({
+    "create_watchlist",
+    "add_watchlist_item",
+    "open_position",
+    "add_position_leg",
+})
+
+
+def _apply_tool_annotations() -> None:
+    """Attach read-only/destructive/idempotent hints to every registered tool."""
+    from mcp_types import ToolAnnotations
+
+    for tool in mcp._tool_manager.list_tools():
+        if tool.name in _DESTRUCTIVE_WRITE_TOOLS:
+            tool.annotations = ToolAnnotations(
+                read_only_hint=False, destructive_hint=True, idempotent_hint=True
+            )
+        elif tool.name in _ADDITIVE_WRITE_TOOLS:
+            tool.annotations = ToolAnnotations(
+                read_only_hint=False, destructive_hint=False, idempotent_hint=False
+            )
+        else:
+            tool.annotations = ToolAnnotations(
+                read_only_hint=True, destructive_hint=False, idempotent_hint=True
+            )
+
+
+_apply_tool_annotations()
 
