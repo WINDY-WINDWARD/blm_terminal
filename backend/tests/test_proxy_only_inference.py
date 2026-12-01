@@ -348,3 +348,100 @@ async def test_wedged_sidecar_restart_failure_emits_terminal_events(monkeypatch)
 
     assert [e["type"] for e in events] == ["error", "done"]
     assert "secret" not in events[0]["message"]
+
+
+@pytest.mark.asyncio
+async def test_transport_error_before_first_event_restarts_and_retries(monkeypatch):
+    """A connection failure before any output replaces the sidecar and retries once."""
+    route_id = "direct:openai"
+    upstream = "gpt-4o-mini"
+    qualified_model = f"blm:{route_id}/{upstream}"
+
+    monkeypatch.setattr(llm_provider, "resolve_active_route_id", AsyncMock(return_value=route_id))
+    monkeypatch.setattr(llm_provider, "_is_route_enabled", AsyncMock(return_value=True))
+    monkeypatch.setattr(llm_provider, "get_route_models", AsyncMock(return_value=[upstream]))
+
+    fake_supervisor = MagicMock()
+    fake_supervisor.ensure_started = AsyncMock(return_value=("127.0.0.1", 8123, "k1"))
+    fake_supervisor.recover = AsyncMock(return_value=("127.0.0.1", 9123, "k2"))
+    fake_supervisor.schedule_recovery = MagicMock()
+    fake_supervisor.request_sync = MagicMock()
+    monkeypatch.setattr(llm_provider, "get_proxy_supervisor", lambda: fake_supervisor)
+
+    calls = {"n": 0}
+    base_urls: list[str] = []
+
+    async def _mock_openai_loop(*args, **kwargs):
+        calls["n"] += 1
+        base_urls.append(kwargs["base_url"])
+        if calls["n"] == 1:
+            yield json.dumps({
+                "type": "error",
+                "error_class": "ConnectError",
+                "stage": "initial_response",
+                "message": "sidecar down",
+            })
+            yield json.dumps({"type": "done"})
+            return
+        yield json.dumps({"type": "token", "text": "ok"})
+        yield json.dumps({"type": "done"})
+
+    monkeypatch.setattr(llm_provider, "_run_openai_loop", _mock_openai_loop)
+
+    events = []
+    async for chunk in llm_provider.stream_chat_completion(
+        messages=[{"role": "user", "content": "hi"}],
+        model=qualified_model,
+        tools=[],
+        tool_executor=AsyncMock(),
+    ):
+        events.append(json.loads(chunk))
+
+    assert [e["type"] for e in events] == ["token", "done"]
+    assert calls["n"] == 2
+    fake_supervisor.recover.assert_awaited_once_with(
+        "first_event_transport_error", preserve_oauth_flow=True
+    )
+    assert base_urls == ["http://127.0.0.1:8123/v1", "http://127.0.0.1:9123/v1"]
+
+
+@pytest.mark.asyncio
+async def test_midstream_transport_error_schedules_background_recovery(monkeypatch):
+    """After output starts, do not retry; replace the sidecar for the next request."""
+    route_id = "direct:openai"
+    upstream = "gpt-4o-mini"
+    qualified_model = f"blm:{route_id}/{upstream}"
+
+    monkeypatch.setattr(llm_provider, "resolve_active_route_id", AsyncMock(return_value=route_id))
+    monkeypatch.setattr(llm_provider, "_is_route_enabled", AsyncMock(return_value=True))
+    monkeypatch.setattr(llm_provider, "get_route_models", AsyncMock(return_value=[upstream]))
+
+    fake_supervisor = MagicMock()
+    fake_supervisor.ensure_started = AsyncMock(return_value=("127.0.0.1", 8123, "k1"))
+    fake_supervisor.schedule_recovery = MagicMock()
+    fake_supervisor.request_sync = MagicMock()
+    monkeypatch.setattr(llm_provider, "get_proxy_supervisor", lambda: fake_supervisor)
+
+    async def _mock_openai_loop(*args, **kwargs):
+        yield json.dumps({"type": "token", "text": "partial"})
+        yield json.dumps({
+            "type": "error",
+            "error_class": "ReadTimeout",
+            "stage": "streaming_deltas",
+            "message": "stream stalled",
+        })
+        yield json.dumps({"type": "done"})
+
+    monkeypatch.setattr(llm_provider, "_run_openai_loop", _mock_openai_loop)
+
+    events = []
+    async for chunk in llm_provider.stream_chat_completion(
+        messages=[{"role": "user", "content": "hi"}],
+        model=qualified_model,
+        tools=[],
+        tool_executor=AsyncMock(),
+    ):
+        events.append(json.loads(chunk))
+
+    assert [e["type"] for e in events] == ["token", "error", "done"]
+    fake_supervisor.schedule_recovery.assert_called_once_with("stream_transport_error")

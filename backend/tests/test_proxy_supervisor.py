@@ -897,3 +897,110 @@ async def test_supervisor_rollback_on_failed_readiness(monkeypatch, tmp_path, mo
     assert cliproxy_core.installed_version() == "8.0.39"
 
 
+
+
+def _watchdog_supervisor(mock_vault, tmp_path):
+    fake_bin = tmp_path / "fake_bin.exe"
+    fake_bin.write_text("binary", encoding="utf-8")
+    supervisor = ProxySupervisor(
+        vault=mock_vault,
+        bin_path=fake_bin,
+        runtime_root=tmp_path / "runtime",
+    )
+    supervisor._watchdog_enabled = True
+    return supervisor
+
+
+@pytest.mark.asyncio
+async def test_watchdog_recovers_dead_child(mock_vault, tmp_path):
+    supervisor = _watchdog_supervisor(mock_vault, tmp_path)
+    supervisor._state = SupervisorState.RUNNING
+    dead_proc = MagicMock()
+    dead_proc.poll.return_value = -9
+    supervisor._process = dead_proc
+
+    with patch.object(supervisor, "_recover_unlocked", new_callable=AsyncMock) as recover:
+        await supervisor._watchdog_tick()
+
+    recover.assert_awaited_once()
+    assert recover.await_args.args[0] == "watchdog_dead_child"
+
+
+@pytest.mark.asyncio
+async def test_watchdog_retries_crashed_state(mock_vault, tmp_path):
+    supervisor = _watchdog_supervisor(mock_vault, tmp_path)
+    supervisor._state = SupervisorState.CRASHED
+    supervisor._process = None
+
+    with patch.object(supervisor, "_recover_unlocked", new_callable=AsyncMock) as recover:
+        await supervisor._watchdog_tick()
+
+    recover.assert_awaited_once()
+    assert recover.await_args.args[0] == "watchdog_recover_crashed"
+
+
+@pytest.mark.asyncio
+async def test_watchdog_ignores_stopped_state(mock_vault, tmp_path):
+    supervisor = _watchdog_supervisor(mock_vault, tmp_path)
+    supervisor._state = SupervisorState.STOPPED
+
+    with patch.object(supervisor, "_recover_unlocked", new_callable=AsyncMock) as recover:
+        await supervisor._watchdog_tick()
+
+    recover.assert_not_awaited()
+
+
+@pytest.mark.asyncio
+async def test_watchdog_disabled_does_nothing(mock_vault, tmp_path):
+    supervisor = _watchdog_supervisor(mock_vault, tmp_path)
+    supervisor._watchdog_enabled = False
+    supervisor._state = SupervisorState.RUNNING
+    dead_proc = MagicMock()
+    dead_proc.poll.return_value = -9
+    supervisor._process = dead_proc
+
+    with patch.object(supervisor, "_recover_unlocked", new_callable=AsyncMock) as recover:
+        await supervisor._watchdog_tick()
+
+    recover.assert_not_awaited()
+
+
+@pytest.mark.asyncio
+async def test_watchdog_requires_two_unresponsive_probes(mock_vault, tmp_path):
+    supervisor = _watchdog_supervisor(mock_vault, tmp_path)
+    supervisor._state = SupervisorState.RUNNING
+    alive_proc = MagicMock()
+    alive_proc.poll.return_value = None
+    supervisor._process = alive_proc
+
+    with patch.object(
+        supervisor, "_management_api_responsive", new_callable=AsyncMock, return_value=False
+    ) as probe, patch.object(
+        supervisor, "_recover_unlocked", new_callable=AsyncMock
+    ) as recover:
+        await supervisor._watchdog_tick()
+        recover.assert_not_awaited()
+        assert supervisor._watchdog_failures == 1
+
+        supervisor._watchdog_next_probe_at = 0.0
+        await supervisor._watchdog_tick()
+
+    recover.assert_awaited_once()
+    assert recover.await_args.args[0] == "watchdog_management_unresponsive"
+    probe.assert_awaited_with(force=True)
+
+
+@pytest.mark.asyncio
+async def test_watchdog_backs_off_after_recovery_failure(mock_vault, tmp_path):
+    supervisor = _watchdog_supervisor(mock_vault, tmp_path)
+    supervisor._state = SupervisorState.CRASHED
+
+    with patch.object(
+        supervisor, "_recover_unlocked", new_callable=AsyncMock,
+        side_effect=RuntimeError("still down"),
+    ):
+        await supervisor._watchdog_tick()
+
+    assert supervisor._watchdog_failures == 1
+    assert supervisor._watchdog_next_probe_at > 0.0
+    assert "RuntimeError" in (supervisor._last_error or "")

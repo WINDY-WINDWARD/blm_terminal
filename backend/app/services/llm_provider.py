@@ -588,6 +588,46 @@ def _is_terminal_stream_event(event: str) -> bool:
     return isinstance(parsed, dict) and parsed.get("type") in {"error", "done"}
 
 
+# Transport failures between the app and the local sidecar. Upstream provider
+# errors (4xx JSON, auth failures) carry no error_class and are not retried.
+_PROXY_TRANSPORT_ERROR_CLASSES = frozenset({
+    "ConnectError",
+    "ConnectTimeout",
+    "ReadTimeout",
+    "WriteTimeout",
+    "PoolTimeout",
+    "ReadError",
+    "WriteError",
+    "RemoteProtocolError",
+    "NetworkError",
+    "ProxyError",
+})
+
+
+def _proxy_transport_error_payload(event: str | None) -> dict[str, Any] | None:
+    if not isinstance(event, str):
+        return None
+    try:
+        parsed = json.loads(event)
+    except (json.JSONDecodeError, TypeError):
+        return None
+    if not isinstance(parsed, dict) or parsed.get("type") != "error":
+        return None
+    if parsed.get("error_class") not in _PROXY_TRANSPORT_ERROR_CLASSES:
+        return None
+    return parsed
+
+
+def _is_proxy_transport_event(event: str | None) -> bool:
+    return _proxy_transport_error_payload(event) is not None
+
+
+def _is_retryable_proxy_event(event: str | None) -> bool:
+    """True for a transport failure that happened before any usable output."""
+    parsed = _proxy_transport_error_payload(event)
+    return parsed is not None and parsed.get("stage") == "initial_response"
+
+
 async def _run_stream_turn(
     client: httpx.AsyncClient,
     url: str,
@@ -942,29 +982,50 @@ async def stream_chat_completion(
 
     stream = _open_stream(host, port, client_key)
     try:
-        first = None
+        timed_out = False
         try:
             first = await _first_event(stream)
         except asyncio.TimeoutError:
+            first = None
+            timed_out = True
+
+        if timed_out or _is_retryable_proxy_event(first):
+            reason = "first_event_timeout" if timed_out else "first_event_transport_error"
             logger.warning(
-                "Proxy produced no events within %.0fs; restarting sidecar",
-                _PROXY_FIRST_EVENT_TIMEOUT,
+                "Proxy stream failed before first event (%s); restarting sidecar",
+                reason,
             )
+            failed_event = first
             try:
                 if hasattr(stream, "aclose"):
                     await stream.aclose()
             except Exception:
                 pass
-            host, port, client_key = await supervisor.recover("first_event_timeout", preserve_oauth_flow=True)
+            try:
+                host, port, client_key = await supervisor.recover(reason, preserve_oauth_flow=True)
+            except Exception as exc:
+                logger.warning("Proxy sidecar recovery failed: %s", type(exc).__name__)
+                if failed_event is None:
+                    raise
+                yield failed_event
+                yield json.dumps({"type": "done"})
+                return
             stream = _open_stream(host, port, client_key)
             first = await _first_event(stream)
+
         if first is not None:
             yield first
             async for chunk in stream:
+                if '"error_class"' in chunk and _is_proxy_transport_event(chunk):
+                    # Output already reached the user, so retrying would
+                    # duplicate it. Replace the sidecar for the next request.
+                    supervisor.schedule_recovery("stream_transport_error")
                 yield chunk
         else:
             yield json.dumps({"type": "done"})
     except Exception as exc:
         logger.warning("Proxy inference stream failed: %s", type(exc).__name__)
+        if isinstance(exc, (httpx.HTTPError, OSError, ConnectionError)):
+            supervisor.schedule_recovery(f"stream_exception_{type(exc).__name__}")
         yield json.dumps({"type": "error", "message": "Inference stream failed (connection error). Try again."})
         yield json.dumps({"type": "done"})

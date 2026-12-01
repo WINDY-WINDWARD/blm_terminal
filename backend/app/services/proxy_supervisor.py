@@ -55,6 +55,16 @@ logger = logging.getLogger("blm.proxy_supervisor")
 _MODEL_CACHE: dict[tuple[int, str], tuple[float, tuple[str, ...]]] = {}
 _MODEL_CACHE_TTL = 300.0
 
+# Background watchdog cadence. The watchdog never starts the sidecar. It only
+# supervises a sidecar that an AI request has already started, so users who
+# never open an AI feature pay no process cost.
+_WATCHDOG_TICK = 5.0
+_WATCHDOG_INTERVAL = 15.0
+_WATCHDOG_RECHECK = 5.0
+_WATCHDOG_FAILURE_THRESHOLD = 2
+_WATCHDOG_BACKOFF_BASE = 5.0
+_WATCHDOG_BACKOFF_MAX = 60.0
+
 
 class SupervisorState(str, Enum):
     STOPPED = "stopped"
@@ -858,6 +868,13 @@ class ProxySupervisor:
         self._recovery_count: int = 0
         self._active_bin_path: Path | None = None
         self._reported_version: str | None = None
+        # Watchdog and scheduled-recovery tasks. The watchdog is opt-in from the
+        # app lifespan and only acts after the sidecar has been started once.
+        self._watchdog_enabled = False
+        self._watchdog_task: asyncio.Task | None = None
+        self._watchdog_failures = 0
+        self._watchdog_next_probe_at = 0.0
+        self._recovery_task: asyncio.Task | None = None
 
     def hold_oauth_flow(self, seconds: float = 600.0) -> None:
         self._oauth_flow_deadline = time.monotonic() + seconds
@@ -921,15 +938,16 @@ class ProxySupervisor:
             raise ProxySupervisorError("CLIProxyAPI is not running; management client unavailable")
         return self._management_client
 
-    async def _management_api_responsive(self) -> bool:
+    async def _management_api_responsive(self, *, force: bool = False) -> bool:
         """Probe the sidecar's management plane, which wedges independently of /healthz.
 
         A hung management API means OAuth start and credential operations will time
         out, and inference typically stalls on the same process. Probe at most once
-        every 15s so normal requests do not pay for it.
+        every 15s so normal requests do not pay for it. The watchdog forces a probe
+        so its own cadence is not suppressed by an earlier request probe.
         """
         now = time.monotonic()
-        if now - self._last_management_probe_at < 15.0:
+        if not force and now - self._last_management_probe_at < 15.0:
             return True
         self._last_management_probe_at = now
         try:
@@ -995,6 +1013,9 @@ class ProxySupervisor:
             "port": self._port,
             "pid": self.pid,
             "restart_count": self._restart_count,
+            "recovery_count": self._recovery_count,
+            "last_recovery_reason": self._last_recovery_reason,
+            "watchdog_enabled": self._watchdog_enabled,
             "last_error": self._last_error,
             "is_running": self.is_running,
             "version": self._reported_version or cliproxy_core.installed_version(),
@@ -1010,6 +1031,136 @@ class ProxySupervisor:
     def cleanup_stale_runtimes(self) -> int:
         """Clean up stale runtime directories and orphaned processes at startup."""
         return cleanup_stale_runtimes(self.get_runtime_root(), active_runtime_dir=self._runtime_dir)
+
+    def enable_watchdog(self) -> None:
+        """Enable background supervision for a sidecar that is already running.
+
+        This does not start the sidecar. It only recovers a sidecar that an AI
+        request started earlier, so idle users keep no extra process.
+        """
+        self._watchdog_enabled = True
+        self._ensure_watchdog_task()
+
+    def _ensure_watchdog_task(self) -> None:
+        if not self._watchdog_enabled:
+            return
+        if self._watchdog_task is not None and not self._watchdog_task.done():
+            return
+        self._watchdog_task = asyncio.create_task(
+            self._watchdog_loop(), name="cliproxy-watchdog"
+        )
+
+    async def _watchdog_loop(self) -> None:
+        while self._watchdog_enabled and self._accepting_requests:
+            try:
+                await asyncio.sleep(_WATCHDOG_TICK)
+                await self._watchdog_tick()
+            except asyncio.CancelledError:
+                break
+            except Exception as exc:
+                logger.warning(
+                    "ProxySupervisor: watchdog tick failed (%s)", type(exc).__name__
+                )
+
+    async def _watchdog_tick(self) -> None:
+        """Recover a dead or wedged sidecar without waiting for the next AI request."""
+        now = time.monotonic()
+        if now < self._watchdog_next_probe_at:
+            return
+        self._watchdog_next_probe_at = now + _WATCHDOG_INTERVAL
+
+        async with self._lock:
+            if not self._watchdog_enabled or not self._accepting_requests:
+                return
+            # A pending OAuth consent flow must not lose its in-memory state.
+            if time.monotonic() < self._oauth_flow_deadline:
+                return
+
+            state = self._state
+            if state in (SupervisorState.STARTING, SupervisorState.STOPPING):
+                return
+
+            reason: str | None = None
+            if state == SupervisorState.CRASHED:
+                reason = "watchdog_recover_crashed"
+            elif state == SupervisorState.RUNNING:
+                if self._process is None or self._process.poll() is not None:
+                    reason = "watchdog_dead_child"
+                else:
+                    healthy = await self._management_api_responsive(force=True)
+                    if healthy:
+                        self._watchdog_failures = 0
+                        return
+                    self._watchdog_failures += 1
+                    if self._watchdog_failures < _WATCHDOG_FAILURE_THRESHOLD:
+                        self._watchdog_next_probe_at = time.monotonic() + _WATCHDOG_RECHECK
+                        return
+                    reason = "watchdog_management_unresponsive"
+
+            if reason is None:
+                return
+
+            try:
+                await self._recover_unlocked(reason)
+            except Exception as exc:
+                self._watchdog_failures += 1
+                self._last_error = f"{type(exc).__name__}: {exc}"
+                delay = min(
+                    _WATCHDOG_BACKOFF_BASE * (2 ** (self._watchdog_failures - 1)),
+                    _WATCHDOG_BACKOFF_MAX,
+                )
+                self._watchdog_next_probe_at = time.monotonic() + delay
+                logger.warning(
+                    "ProxySupervisor: watchdog recovery failed (%s); retry in %.0fs",
+                    type(exc).__name__,
+                    delay,
+                )
+                return
+
+            self._watchdog_failures = 0
+            self._watchdog_next_probe_at = time.monotonic() + _WATCHDOG_INTERVAL
+
+    def schedule_recovery(self, reason: str) -> None:
+        """Recover in the background after a stream fails mid-response.
+
+        A mid-stream failure cannot be retried without duplicating output, but
+        the sidecar must be replaced so the next request succeeds.
+        """
+        if not self._accepting_requests:
+            return
+        if self._recovery_task is not None and not self._recovery_task.done():
+            return
+        self._recovery_task = asyncio.create_task(
+            self._recover_safely(reason), name="cliproxy-recovery"
+        )
+        self._recovery_task.add_done_callback(self._clear_recovery_task)
+
+    def _clear_recovery_task(self, task: asyncio.Task) -> None:
+        if self._recovery_task is task:
+            self._recovery_task = None
+
+    async def _recover_safely(self, reason: str) -> None:
+        try:
+            await self.recover(reason)
+        except asyncio.CancelledError:
+            raise
+        except Exception as exc:
+            logger.warning(
+                "ProxySupervisor: scheduled recovery failed (%s)", type(exc).__name__
+            )
+
+    async def _shutdown_background_tasks(self) -> None:
+        tasks = [
+            task
+            for task in (self._watchdog_task, self._recovery_task)
+            if task is not None and not task.done()
+        ]
+        self._watchdog_task = None
+        self._recovery_task = None
+        for task in tasks:
+            task.cancel()
+        if tasks:
+            await asyncio.gather(*tasks, return_exceptions=True)
 
     async def ensure_started(self) -> tuple[str, int, str]:
         """Lazily ensure the proxy is running and ready. Returns (host, port, client_key)."""
@@ -1323,6 +1474,7 @@ class ProxySupervisor:
         self._restart_count = 0
         self._reported_version = self._parse_version_banner()
         logger.info("ProxySupervisor: CLIProxyAPI is RUNNING (child pid=%d)", self._process.pid)
+        self._ensure_watchdog_task()
 
     async def _poll_readiness(self, timeout: float) -> bool:
         start_time = time.monotonic()
@@ -1471,6 +1623,8 @@ class ProxySupervisor:
         self._invalidate_model_cache()
         if permanent:
             self._accepting_requests = False
+            self._watchdog_enabled = False
+        await self._shutdown_background_tasks()
         await self._cancel_sync()
         async with self._lock:
             if self._state == SupervisorState.STOPPED and (not self._runtime_dir or not self._runtime_dir.exists()):

@@ -918,6 +918,9 @@ async def lifespan(app: FastAPI) -> AsyncGenerator[None, None]:
     try:
         from app.services.proxy_supervisor import get_proxy_supervisor
         get_proxy_supervisor().cleanup_stale_runtimes()
+        # Supervise the sidecar in the background after the first AI request
+        # starts it. Dead or wedged sidecars recover without an app restart.
+        get_proxy_supervisor().enable_watchdog()
     except Exception as exc:
         logger.warning("ProxySupervisor: startup stale cleanup error: %s", exc)
 
