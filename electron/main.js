@@ -515,7 +515,10 @@ async function startApp() {
 
     const rawMcpEnabled = terminalStorageData['terminal.mcpServerEnabled'];
     const mcpEnabled = rawMcpEnabled === true || rawMcpEnabled === 'true';
-    const rawMcpPort = terminalStorageData['terminal.mcpServerPort'];
+    // `atomWithStorage` does not write the default value, so a user who enables
+    // the MCP server without editing the port has no stored key. Use the
+    // documented default so the backend binds the fixed port.
+    const rawMcpPort = terminalStorageData['terminal.mcpServerPort'] ?? 4747;
     let mcpFixedPort = null;
     if (typeof rawMcpPort === 'number' && Number.isInteger(rawMcpPort)) {
       if (rawMcpPort >= 1024 && rawMcpPort <= 65535) {
@@ -532,7 +535,11 @@ async function startApp() {
       log(`MCP fixed port: ${mcpFixedPort}`);
     } else {
       mcpFixedPort = null;
-      log('MCP fixed port: disabled (ephemeral)');
+      log(
+        mcpEnabled
+          ? 'MCP fixed port: invalid stored port, using ephemeral'
+          : 'MCP fixed port: disabled (ephemeral)'
+      );
     }
 
     pythonProcess = spawn(pythonCmd, pythonArgs, {
