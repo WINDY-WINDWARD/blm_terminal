@@ -2029,8 +2029,8 @@ async def get_upcoming_events(symbol: str) -> dict[str, Any]:
         symbol: The NSE ticker symbol (e.g., 'RELIANCE', 'TCS').
     """
     try:
-        from app.routers.announcements import get_event_calendar_cached
-        events = get_event_calendar_cached()
+        from app.routers.announcements import aget_event_calendar_cached
+        events = await aget_event_calendar_cached()
         symbol_upper = symbol.upper()
         now = datetime.now()
         
@@ -2060,8 +2060,8 @@ async def get_recent_announcements(symbol: str) -> dict[str, Any]:
         symbol: The NSE ticker symbol (e.g., 'RELIANCE').
     """
     try:
-        from app.routers.announcements import get_past_results_cached
-        past = get_past_results_cached()
+        from app.routers.announcements import aget_past_results_cached
+        past = await aget_past_results_cached()
         symbol_upper = symbol.upper()
         filtered = [e.model_dump() for e in past if e.symbol == symbol_upper]
         return {"announcements": filtered}
