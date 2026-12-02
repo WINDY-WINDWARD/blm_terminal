@@ -48,7 +48,7 @@ This README explains how to run the backend locally and lists all available endp
   - `news_fetcher.py` / `news_aggregator.py` — news fetching + multi-source aggregation
   - `news_sources.py` / `rss_parser.py` — news source definitions + RSS parsing
   - `moneycontrol_client.py` — MoneyControl market/stock data
-  - `morningstar_client.py` — Morningstar India fair values (uses `rookiepy` for browser cookies)
+  - `morningstar_client.py` — Morningstar India fair values (mints anonymous session tokens via the browser harvester)
   - `ai_summarizer.py` / `ai_chat_service.py` — LLM summarization and chat
   - `indicators.py` / `momentum.py` / `returns.py` — technical indicators and return calculations
   - `ticker_warehouse.py` — tick data warehouse
@@ -414,7 +414,7 @@ Two async tasks sync fair values from Morningstar India:
 - **`sync_watchlist_fair_values()`** — Runs at startup and periodically. Fetches fair values for all symbols in watchlists.
 - **`sync_all_fair_values()`** — Runs once daily. Fetches fair values for the entire stock universe and resolves missing Morningstar IDs.
 
-Both tasks use `rookiepy` to obtain browser cookies for Morningstar's authenticated API.
+Both tasks mint anonymous session tokens for Morningstar's API through the consent-gated browser harvester.
 
 **Dev trigger:**
 ```python
