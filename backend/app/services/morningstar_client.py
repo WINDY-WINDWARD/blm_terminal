@@ -125,6 +125,31 @@ def _id_cache_set(symbol: str, ms_id: str) -> None:
     _id_cache[symbol.upper()] = (time.monotonic() + ID_CACHE_TTL, ms_id)
 
 
+def _select_nse_id(xml_text: str, symbol: str) -> str | None:
+    """Return the Morningstar ID whose NSE ticker exactly matches ``symbol``.
+
+    Autocomplete returns several companies for one query. Taking the first NSE
+    row mapped RELIANCE to Reliance Broadcast Network (0P0000NIOM) instead of
+    Reliance Industries (0P0000B1W1). Require an exact ticker match so a
+    similarly named company can never win.
+    """
+    root = ET.fromstring(xml_text)
+    wanted = symbol.strip().upper()
+
+    for table in root.findall(".//Table"):
+        exchange = (table.findtext("Exchange") or "").strip()
+        if exchange != "NSE":
+            continue
+        ticker = (table.findtext("Ticker") or "").strip().upper()
+        if ticker != wanted:
+            continue
+        ms_id = (table.findtext("ID") or "").strip()
+        if ms_id:
+            return ms_id
+
+    return None
+
+
 class MorningstarClient:
     """Client for Morningstar India API."""
 
@@ -147,23 +172,36 @@ class MorningstarClient:
             return await self._refresh_tokens()
 
     async def _refresh_tokens(self) -> dict[str, str]:
-        """Fetch fresh tokens from Morningstar page using anonymous browser harvester."""
-        url = DEFAULT_TOKEN_PAGE
-        html = await harvest_public_html(url)
-        if not html:
-            logger.info("Morningstar token harvesting via browser returned empty; trying anonymous HTTP GET")
-            try:
-                client = await _get_client()
-                headers = {
-                    "Accept": "text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8",
-                    "User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/120.0.0.0 Safari/537.36",
-                }
-                response = await client.get(url, headers=headers)
-                if response.status_code == 200:
-                    html = response.text
-            except Exception as e:
-                logger.warning("Failed to fetch token page via HTTP: %s", type(e).__name__)
+        """Fetch fresh tokens from the Morningstar page.
 
+        The plain HTTP page is tried first: the harvester caches HTML for 24
+        hours, but the tokens embedded in that HTML expire after one hour.
+        A cached harvest therefore returned 401 on every refresh. The
+        harvester is a fallback and is forced to bypass its cache.
+        """
+        url = DEFAULT_TOKEN_PAGE
+        html = ""
+        try:
+            client = await _get_client()
+            headers = {
+                "Accept": "text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8",
+                "User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/120.0.0.0 Safari/537.36",
+            }
+            response = await client.get(url, headers=headers)
+            if response.status_code == 200:
+                html = response.text
+            else:
+                logger.warning("Token page HTTP status %s", response.status_code)
+        except Exception as e:
+            logger.warning("Failed to fetch token page via HTTP: %s", type(e).__name__)
+
+        if html:
+            tokens = await self._extract_tokens_from_html(html)
+            if tokens:
+                return tokens
+
+        logger.info("Morningstar token page HTTP fetch failed or had no tokens; trying browser harvester")
+        html = await harvest_public_html(url, force=True)
         if not html:
             logger.warning("Failed to fetch Morningstar token page")
             return {}
@@ -250,18 +288,12 @@ class MorningstarClient:
             response = await client.get(url, headers=headers)
             response.raise_for_status()
             
-            root = ET.fromstring(response.text)
-            
-            for table in root.findall(".//Table"):
-                exchange_elem = table.find("Exchange")
-                if exchange_elem is not None and exchange_elem.text == "NSE":
-                    ms_id_elem = table.find("ID")
-                    if ms_id_elem is not None and ms_id_elem.text:
-                        ms_id = ms_id_elem.text
-                        logger.info(f"Autocomplete found NSE ID for {symbol}: {ms_id}")
-                        return ms_id
-            
-            logger.warning(f"No NSE ID found for {symbol} in autocomplete results")
+            ms_id = _select_nse_id(response.text, symbol)
+            if ms_id:
+                logger.info(f"Autocomplete found NSE ID for {symbol}: {ms_id}")
+                return ms_id
+
+            logger.warning(f"No exact NSE ticker match for {symbol} in autocomplete results")
             return None
         except Exception as e:
             logger.error("Autocomplete search failed for %s: %s", symbol, type(e).__name__)

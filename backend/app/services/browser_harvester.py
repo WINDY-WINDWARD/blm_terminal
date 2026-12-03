@@ -888,12 +888,13 @@ async def harvest_local_storage(url: str, key: str, wait_selector: str | None = 
         return result
 
 
-async def harvest_public_html(url: str, selector: str | None = None, ttl_seconds: int = 86400) -> str | None:
+async def harvest_public_html(url: str, selector: str | None = None, ttl_seconds: int = 86400, force: bool = False) -> str | None:
     """Navigate to URL as anonymous visitor and return HTML of selector (or whole page).
     
     Guarded by:
     1. User consent check
-    2. Cache check
+    2. Cache check (skipped when force=True, e.g. re-fetch after a 401
+       where the cached HTML holds an expired token)
     3. asyncio.Lock
     """
     if not await get_consent_status():
@@ -901,10 +902,11 @@ async def harvest_public_html(url: str, selector: str | None = None, ttl_seconds
         return None
 
     cache_key = _get_cache_key("html", url, selector or "all")
-    cached = await get_cached_item(cache_key)
-    if cached is not None:
-        logger.debug("BrowserHarvester: returned cached html for %s", url)
-        return str(cached)
+    if not force:
+        cached = await get_cached_item(cache_key)
+        if cached is not None:
+            logger.debug("BrowserHarvester: returned cached html for %s", url)
+            return str(cached)
 
     # Fast path: persistent warm browser.
     if _WARM_READY.is_set():
@@ -918,9 +920,10 @@ async def harvest_public_html(url: str, selector: str | None = None, ttl_seconds
             logger.debug("BrowserHarvester: warm html path failed, falling back to cold: %s", e)
 
     async with _BROWSER_LOCK:
-        cached = await get_cached_item(cache_key)
-        if cached is not None:
-            return str(cached)
+        if not force:
+            cached = await get_cached_item(cache_key)
+            if cached is not None:
+                return str(cached)
 
         ready = await _ensure_browser_binaries()
         if not ready:
