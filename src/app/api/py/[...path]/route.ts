@@ -87,19 +87,25 @@ async function proxyRequest(
     const isOauthFlow =
       normalizedPath === 'ai/routes/oauth/start' ||
       normalizedPath === 'ai/routes/oauth/callback'
+    // The first Morningstar call mints anonymous session tokens in a headless
+    // browser. That cold harvest takes about 70s, longer than the 60s default,
+    // so the proxy returned 504 while the backend finished successfully.
+    const isMorningstarFairValue = normalizedPath.startsWith('morningstar/fairvalue/')
+    const isMomentumLeaderboard = normalizedPath === 'ticker/momentum-leaderboard'
 
     // Give summarizer 660s (exceeding backend 600s stream cap by 60s);
     // give the agent chat loop 30 mins (it may run up to 60 tool iterations
     // under a 1500s in-loop wall-clock guard); give other streams 10 mins
-    // (600s); give OAuth flow calls 120s; give standard requests 60s to allow
-    // for cold-start web harvesting / rate-limited endpoints
+    // (600s); give OAuth flow, cold Morningstar calls, and the momentum
+    // leaderboard 120s; give standard requests 60s to allow for rate-limited
+    // endpoints.
     const timeoutMs = isSummary
       ? 660000
       : isChatStream
         ? 1800000
         : isSse
           ? 600000
-          : isOauthFlow
+          : isOauthFlow || isMorningstarFairValue || isMomentumLeaderboard
             ? 120000
             : 60000
 
@@ -179,10 +185,15 @@ async function proxyRequest(
       return new Response(rawBody, { status: upstream.status, headers: resHeaders })
     }
 
-    // Fallback for 200 OK responses that are not JSON — forward as plain text
-    const res = new Response(rawBody, { status: upstream.status })
-    if (upstreamSetCookie) res.headers.set('set-cookie', upstreamSetCookie)
-    return res
+    // Fallback for 200 OK responses that are not JSON (CSV exports, plain text).
+    // Forward the upstream content headers so a download keeps its MIME type and
+    // filename. A bare Response would default to text/plain and drop the filename.
+    const fallbackHeaders = new Headers()
+    if (contentType) fallbackHeaders.set('content-type', contentType)
+    const contentDisposition = upstream.headers.get('content-disposition')
+    if (contentDisposition) fallbackHeaders.set('content-disposition', contentDisposition)
+    if (upstreamSetCookie) fallbackHeaders.set('set-cookie', upstreamSetCookie)
+    return new Response(rawBody, { status: upstream.status, headers: fallbackHeaders })
   } catch (err: unknown) {
     const errorName = err instanceof Error ? err.name : ''
     const message = err instanceof Error ? err.message : 'Unknown error'

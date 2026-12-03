@@ -104,6 +104,32 @@ describe('POST /api/py/[...path] — multipart proxying', () => {
 
     expect(fetchSpy.mock.calls[0][1].body).toBe(payload);
   });
+
+  it('forwards content-type and content-disposition for non-JSON downloads', async () => {
+    fetchSpy.mockResolvedValueOnce(
+      new Response('symbol,date\nRELIANCE,2026-12-02', {
+        status: 200,
+        headers: {
+          'content-type': 'text/csv',
+          'content-disposition': 'attachment; filename="corporate-filings.csv"',
+        },
+      }),
+    );
+
+    const request = new NextRequest('http://localhost/api/py/corporatefilings/RELIANCE/csv', {
+      method: 'GET',
+    });
+    const response = await GET(request, {
+      params: Promise.resolve({ path: ['corporatefilings', 'RELIANCE', 'csv'] }),
+    });
+
+    expect(response.status).toBe(200);
+    expect(response.headers.get('content-type')).toBe('text/csv');
+    expect(response.headers.get('content-disposition')).toBe(
+      'attachment; filename="corporate-filings.csv"',
+    );
+    expect(await response.text()).toBe('symbol,date\nRELIANCE,2026-12-02');
+  });
 });
 
 describe('Proxy request timeout budgets and 504 mapping', () => {
@@ -205,6 +231,26 @@ describe('Proxy request timeout budgets and 504 mapping', () => {
       params: Promise.resolve({ path: ['ai', 'summarize', 'extra'] }),
     });
     expect(timeoutSpy).toHaveBeenLastCalledWith(60000);
+  });
+
+  it('assigns 120s (120,000ms) to Morningstar fair value for the cold token harvest', async () => {
+    const request = new NextRequest('http://localhost/api/py/morningstar/fairvalue/RELIANCE', {
+      method: 'GET',
+    });
+    await GET(request, {
+      params: Promise.resolve({ path: ['morningstar', 'fairvalue', 'RELIANCE'] }),
+    });
+    expect(timeoutSpy).toHaveBeenLastCalledWith(120000);
+  });
+
+  it('assigns 120s (120,000ms) to the momentum leaderboard slow computation', async () => {
+    const request = new NextRequest('http://localhost/api/py/ticker/momentum-leaderboard', {
+      method: 'GET',
+    });
+    await GET(request, {
+      params: Promise.resolve({ path: ['ticker', 'momentum-leaderboard'] }),
+    });
+    expect(timeoutSpy).toHaveBeenLastCalledWith(120000);
   });
 
   it('keeps 600s (600,000ms) timeout for SSE stream requests', async () => {
