@@ -46,6 +46,7 @@ _CLIENT_SECRET = re.compile(r"(?i)\bclient_secret=[^\s&]+")
 _PASSWORD = re.compile(r"(?i)\bpassword=[^\s&]+")
 _SENTINEL_PREFIX = re.compile(r"(?i)SENTINEL[_\w]*SECRET[_\w]*")
 _SENTINEL_SUFFIX = re.compile(r"(?i)SECRET[_\w]*SENTINEL[_\w]*")
+_DIAGNOSTIC_SENTINEL = re.compile(r"(?i)\bSENTINEL[_\w]*")
 _QUERY_TAIL = re.compile(r"([?&])[^\s]+")
 
 
@@ -76,6 +77,7 @@ def redact_text(
     text = _QUERY_SECRETS.sub(r"\1[REDACTED]", text)
     text = _SENTINEL_PREFIX.sub("[REDACTED_SENTINEL]", text)
     text = _SENTINEL_SUFFIX.sub("[REDACTED_SENTINEL]", text)
+    text = _DIAGNOSTIC_SENTINEL.sub("[REDACTED_SENTINEL]", text)
 
     if limit is not None and len(text) > limit:
         text = text[:limit] + "..."

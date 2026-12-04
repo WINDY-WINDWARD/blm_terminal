@@ -851,6 +851,14 @@ async def lifespan(app: FastAPI) -> AsyncGenerator[None, None]:
     # resets the root logger to WARNING/stderr-only.  Restore our handlers now.
     _configure_logging()
 
+    # A hard kill leaves JobExecution and Job rows in "running" forever. Close
+    # them before the orchestrator can start a fresh execution for the same key.
+    try:
+        from app.jobs.runner import reap_interrupted_job_state
+        await reap_interrupted_job_state()
+    except Exception:
+        logger.exception("Startup job-state reconciliation failed; continuing")
+
     logger.info("Database schema up to date")
     cleanup_task = await start_cache_cleanup()
 
@@ -1157,6 +1165,204 @@ app.include_router(internal_router, prefix="/api")
 app.include_router(internal_router)
 
 
+def _port_is_free(port: int, host: str = "127.0.0.1") -> bool:
+    """Return True when the loopback port can be bound right now."""
+    import socket
+
+    sock = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+    try:
+        sock.bind((host, port))
+        return True
+    except OSError:
+        return False
+    finally:
+        sock.close()
+
+
+def _port_owner_pids(port: int) -> set[int]:
+    """Find PIDs listening on a TCP port, with a netstat fallback."""
+    pids: set[int] = set()
+    try:
+        import psutil
+
+        for conn in psutil.net_connections(kind="inet"):
+            if conn.status != "LISTEN" or not conn.pid:
+                continue
+            laddr = conn.laddr
+            local_port = getattr(laddr, "port", None)
+            if local_port is None and laddr:
+                local_port = laddr[1]
+            if local_port == port:
+                pids.add(conn.pid)
+    except Exception:
+        pids.clear()
+
+    if pids:
+        return pids
+
+    try:
+        import subprocess
+
+        output = subprocess.check_output(
+            ["netstat", "-ano", "-p", "tcp"],
+            text=True,
+            encoding="utf-8",
+            errors="replace",
+        )
+        for line in output.splitlines():
+            parts = line.split()
+            if len(parts) < 5 or parts[0].upper() != "TCP":
+                continue
+            if parts[3].upper() != "LISTENING":
+                continue
+            if parts[1].rsplit(":", 1)[-1] != str(port):
+                continue
+            try:
+                pids.add(int(parts[4]))
+            except ValueError:
+                continue
+    except Exception:
+        pass
+
+    return pids
+
+
+def _process_details(pid: int) -> dict | None:
+    """Return name, cmdline and cwd for a PID, or None when inaccessible."""
+    try:
+        import psutil
+
+        proc = psutil.Process(pid)
+        info = {
+            "pid": pid,
+            "name": proc.name(),
+            "cmdline": proc.cmdline(),
+            "cwd": "",
+        }
+        try:
+            info["cwd"] = proc.cwd()
+        except Exception:
+            pass
+        return info
+    except Exception:
+        return None
+
+
+def _is_blm_backend_process(info: dict) -> bool:
+    """True only for a BLM backend process, never for an unrelated listener."""
+    name = str(info.get("name") or "").lower()
+    cmdline = [str(part) for part in (info.get("cmdline") or [])]
+    joined = " ".join(cmdline).lower()
+    cwd = str(info.get("cwd") or "").lower()
+
+    if name in {"blm-backend.exe", "blm-backend"}:
+        return True
+    if not name.startswith("python"):
+        return False
+
+    backend_script = "backend/main.py" in joined or "backend\\main.py" in joined
+    repo_cwd = "blm_terminal" in cwd and cwd.rstrip("\\/").endswith("backend")
+    uvicorn_main = "main:app" in joined or "main.py" in joined
+    return (backend_script and ("blm_terminal" in joined or "ai-picks-reliability" in joined)) or (
+        repo_cwd and uvicorn_main
+    )
+
+
+def _ensure_fixed_port_available(port: int, timeout: float = 10.0) -> bool:
+    """Free a fixed port held by an orphaned BLM backend, or refuse to start.
+
+    A foreign listener is never terminated. Only ``blm-backend`` or a Python
+    process running this repository's backend is eligible for automatic cleanup.
+    """
+    if _port_is_free(port):
+        return True
+
+    owner_pids = _port_owner_pids(port)
+    if not owner_pids:
+        logger.error(
+            "Port %s is in use but its owning process could not be identified",
+            port,
+        )
+        return False
+
+    details = [info for info in (_process_details(pid) for pid in owner_pids) if info]
+    if not details:
+        logger.error(
+            "Port %s is held by PID(s) %s but process details are unavailable",
+            port,
+            sorted(owner_pids),
+        )
+        return False
+
+    foreign = [info for info in details if not _is_blm_backend_process(info)]
+    if foreign:
+        for info in foreign:
+            logger.error(
+                "Port %s is held by another application: pid=%s name=%s cmdline=%s",
+                port,
+                info.get("pid"),
+                info.get("name"),
+                " ".join(info.get("cmdline") or [])[:300],
+            )
+        return False
+
+    import os
+
+    import psutil
+
+    for info in details:
+        pid = int(info["pid"])
+        if pid == os.getpid():
+            continue
+        try:
+            proc = psutil.Process(pid)
+            logger.warning(
+                "Port %s is held by an orphaned BLM backend (pid=%s); terminating it",
+                port,
+                pid,
+            )
+            proc.terminate()
+        except Exception as exc:
+            logger.warning(
+                "Failed to terminate orphaned BLM backend pid=%s: %s",
+                pid,
+                type(exc).__name__,
+            )
+
+    deadline = time.monotonic() + timeout
+    while time.monotonic() < deadline:
+        if _port_is_free(port):
+            return True
+        time.sleep(0.25)
+
+    for info in details:
+        pid = int(info["pid"])
+        if pid == os.getpid():
+            continue
+        try:
+            proc = psutil.Process(pid)
+            if proc.is_running():
+                logger.warning(
+                    "Orphaned BLM backend pid=%s did not exit; killing it",
+                    pid,
+                )
+                proc.kill()
+        except Exception:
+            pass
+
+    deadline = time.monotonic() + 3.0
+    while time.monotonic() < deadline:
+        if _port_is_free(port):
+            return True
+        time.sleep(0.25)
+
+    logger.error(
+        "Port %s is still busy after terminating orphaned BLM backend processes",
+        port,
+    )
+    return False
+
+
 if __name__ == "__main__":
     import socket as _socket
     import sys as _sys
@@ -1166,7 +1372,13 @@ if __name__ == "__main__":
     # port and reports BLM_BACKEND_PORT=<n> on stdout for the Electron parent.
     # Explicit PORT (launch scripts, uvicorn CLI) keeps working unchanged.
     requested = int(_os.environ.get("PORT", "0") or 0)
-    if not requested:
+    if requested:
+        # A fixed port can survive an unclean shutdown. Own it only when the
+        # listener is positively identified as this app's backend.
+        if not _ensure_fixed_port_available(requested):
+            logger.error("Refusing to start: fixed backend port %s is unavailable", requested)
+            _sys.exit(1)
+    else:
         _sock = _socket.socket(_socket.AF_INET, _socket.SOCK_STREAM)
         _sock.bind(("127.0.0.1", 0))
         requested = _sock.getsockname()[1]

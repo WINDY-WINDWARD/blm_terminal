@@ -326,23 +326,129 @@ async def _save_trace(db: AsyncSession, symbol: str, role: str, prompt: str, res
         logger.error("Failed to save AI trace: %s", type(e).__name__)
 
 
-def _extract_json_block(content: str, tag: str) -> dict | list:
-    """Safely extract JSON from within XML-style tags, handling markdown code blocks."""
-    # Find the LAST occurrence of the tags to avoid matching conversational mentions
-    start_idx = content.rfind(f"<{tag}>")
-    end_idx = content.rfind(f"</{tag}>")
-    if start_idx != -1 and end_idx != -1 and start_idx < end_idx:
-        content = content[start_idx + len(f"<{tag}>"):end_idx].strip()
-    
-    # Use regex to find the innermost JSON if it's wrapped in markdown
-    match = re.search(r"```(?:json)?\n?(.*?)\n?```", content, re.DOTALL)
-    if match:
-        json_str = match.group(1).strip()
-    else:
-        json_str = content.strip()
-        
-    return json.loads(json_str)
+def _balanced_json_candidates(text: str) -> list[str]:
+    """Return every balanced JSON object/array substring, in source order.
 
+    Braces and brackets inside JSON strings are ignored. Nested structures are
+    tracked with a stack. A mismatched closer resets the current candidate.
+    """
+    candidates: list[str] = []
+    stack: list[str] = []
+    start = -1
+    in_string = False
+    escaped = False
+
+    for index, char in enumerate(text):
+        if in_string:
+            if escaped:
+                escaped = False
+            elif char == "\\":
+                escaped = True
+            elif char == '"':
+                in_string = False
+            continue
+
+        if char == '"':
+            in_string = True
+        elif char in "{[":
+            if not stack:
+                start = index
+            stack.append("}" if char == "{" else "]")
+        elif char in "}]":
+            if not stack:
+                continue
+            if char != stack[-1]:
+                stack.clear()
+                start = -1
+                continue
+            stack.pop()
+            if not stack and start != -1:
+                candidates.append(text[start:index + 1])
+                start = -1
+
+    return candidates
+
+
+def _extract_json_block(
+    content: str,
+    tag: str,
+    expected_type: type | tuple[type, ...] | None = None,
+) -> dict | list:
+    """Extract JSON from a tagged block, fenced block, or free-form narration.
+
+    The last balanced object/array wins when the model omits the required tags.
+    ``expected_type`` rejects a structurally valid block of the wrong shape.
+    """
+    candidates: list[str] = []
+
+    tag_blocks = re.findall(
+        rf"<{re.escape(tag)}>(.*?)</{re.escape(tag)}>",
+        content,
+        re.DOTALL,
+    )
+    if not tag_blocks:
+        start_idx = content.rfind(f"<{tag}>")
+        if start_idx != -1:
+            tag_blocks = [content[start_idx + len(f"<{tag}>"):]]
+
+    for block in reversed(tag_blocks):
+        stripped = block.strip()
+        if stripped:
+            candidates.append(stripped)
+        candidates.extend(reversed(_balanced_json_candidates(block)))
+
+    fences = re.findall(r"```(?:json)?\s*(.*?)```", content, re.DOTALL | re.IGNORECASE)
+    for fence in reversed(fences):
+        stripped = fence.strip()
+        if stripped:
+            candidates.append(stripped)
+        candidates.extend(reversed(_balanced_json_candidates(fence)))
+
+    candidates.extend(reversed(_balanced_json_candidates(content)))
+    whole = content.strip()
+    if whole:
+        candidates.append(whole)
+
+    seen: set[str] = set()
+    for candidate in candidates:
+        if candidate in seen:
+            continue
+        seen.add(candidate)
+        try:
+            parsed = json.loads(candidate)
+        except (json.JSONDecodeError, TypeError):
+            continue
+        if expected_type is not None and not isinstance(parsed, expected_type):
+            continue
+        return parsed
+
+    expected_label = "any JSON value" if expected_type is None else str(expected_type)
+    raise ValueError(
+        f"Could not extract valid JSON for <{tag}> (expected {expected_label})."
+    )
+
+
+def _try_extract_json_block(
+    content: str,
+    tag: str,
+    expected_type: type | tuple[type, ...] | None = None,
+) -> dict | list | None:
+    """Return parsed JSON or None when no valid block is present."""
+    try:
+        return _extract_json_block(content, tag, expected_type)
+    except (ValueError, TypeError):
+        return None
+
+
+def _log_parse_failure(label: str, exc: Exception, text: str) -> None:
+    """Log a redacted 500-character response tail for parse diagnostics."""
+    tail = redact_text(text[-500:], limit=500)
+    logger.error(
+        "%s parsing failed: %s; response tail: %s",
+        label,
+        type(exc).__name__,
+        tail,
+    )
 
 
 async def _run_agent_loop(
@@ -351,11 +457,23 @@ async def _run_agent_loop(
     system_prompt: str | None = None,
     label: str = "Agent",
     reasoning_level: str | None = None,
+    required_tag: str | None = None,
+    expected_type: type | tuple[type, ...] | None = None,
 ) -> str:
     seen_calls = set()
     async def executor(tool_calls: list[dict]) -> tuple[list[str], list[dict]]:
         return await _run_tools_parallel(tool_calls, seen_calls)
-        
+
+    validator = None
+    continuation_prompt = None
+    if required_tag:
+        validator = lambda text: _try_extract_json_block(text, required_tag, expected_type) is not None
+        continuation_prompt = (
+            f"You stopped before emitting the final <{required_tag}> JSON. "
+            f"Continue and finish now. Your reply must end with a complete, valid "
+            f"<{required_tag}> block."
+        )
+
     full_content = ""
     async for chunk in stream_chat_completion(
         messages=messages,
@@ -370,6 +488,8 @@ async def _run_agent_loop(
         first_delta_deadline=600.0,
         idle_delta_deadline=600.0,
         reasoning_level=reasoning_level,
+        response_validator=validator,
+        continuation_prompt=continuation_prompt,
     ):
         evt = json.loads(chunk)
         if evt["type"] == "token":
@@ -379,7 +499,7 @@ async def _run_agent_loop(
             msg = evt.get("message", "API error")
             err_prefix = f" [{err_class}]" if err_class else ""
             raise RuntimeError(f"AI provider error{err_prefix}: {msg}")
-            
+
     if not full_content.strip():
         raise RuntimeError(f"{label} stream produced empty content")
     return full_content
@@ -399,12 +519,15 @@ async def _run_agent_loop_retry(
     label: str,
     attempts: int = 3,
     reasoning_level: str | None = None,
+    required_tag: str | None = None,
+    expected_type: type | tuple[type, ...] | None = None,
 ) -> str:
     """Run the agent loop, retrying transport/API errors (429, tokens, network).
 
     Parse errors are NOT retried here — they surface from _extract_json_block
     in the caller, where retrying cannot help. Within one AI Picks run,
-    ReadTimeout is not repeated.
+    ReadTimeout is not repeated. A missing final answer is not retried because
+    the provider already exhausted its bounded continuation attempts.
     """
     last_err: Exception | None = None
     for i in range(attempts):
@@ -415,10 +538,15 @@ async def _run_agent_loop_retry(
                 system_prompt,
                 label=label,
                 reasoning_level=reasoning_level,
+                required_tag=required_tag,
+                expected_type=expected_type,
             )
         except Exception as e:
             last_err = e
             logger.warning("%s attempt %d/%d failed: %s", label, i + 1, attempts, type(e).__name__)
+            if "FinalAnswerMissing" in str(e):
+                logger.warning("%s never produced its required final answer: aborting retries", label)
+                break
             if _is_read_timeout_error(e):
                 logger.warning(f"{label} encountered read timeout: aborting retries for this run")
                 break
@@ -446,6 +574,8 @@ async def _call_hunter(db: AsyncSession, market_context: str = "") -> tuple[list
             system_prompt=sys_prompt,
             label="Hunter",
             reasoning_level=reasoning_level,
+            required_tag="picks",
+            expected_type=list,
         )
     except Exception as e:
         duration = int((time.time() - start_time) * 1000)
@@ -454,13 +584,16 @@ async def _call_hunter(db: AsyncSession, market_context: str = "") -> tuple[list
         return [], f"Hunter API failed after retries: {err_msg}"
 
     duration = int((time.time() - start_time) * 1000)
-    await _save_trace(db, "MULTI", "HUNTER", full_prompt, text, duration, "SUCCESS")
-
     try:
-        return _extract_json_block(text, "picks"), None
+        picks = _extract_json_block(text, "picks", list)
     except Exception as e:
-        logger.error("Hunter parsing failed: %s", type(e).__name__)
-        return [], f"Hunter output unparseable: {type(e).__name__}"
+        _log_parse_failure("Hunter", e, text)
+        err_msg = f"Hunter output unparseable: {type(e).__name__}"
+        await _save_trace(db, "MULTI", "HUNTER", full_prompt, text, duration, "FAILED", err_msg)
+        return [], err_msg
+
+    await _save_trace(db, "MULTI", "HUNTER", full_prompt, text, duration, "SUCCESS")
+    return picks, None
 
 
 async def _call_verifier(db: AsyncSession, proposed_picks: list[dict], market_context: str = "") -> tuple[list[dict], str | None]:
@@ -482,6 +615,8 @@ async def _call_verifier(db: AsyncSession, proposed_picks: list[dict], market_co
             system_prompt=sys_prompt,
             label="Verifier",
             reasoning_level=reasoning_level,
+            required_tag="verified_picks",
+            expected_type=list,
         )
     except Exception as e:
         duration = int((time.time() - start_time) * 1000)
@@ -490,13 +625,16 @@ async def _call_verifier(db: AsyncSession, proposed_picks: list[dict], market_co
         return [], f"Verifier API failed after retries: {err_msg}"
 
     duration = int((time.time() - start_time) * 1000)
-    await _save_trace(db, "MULTI", "VERIFIER", full_prompt, text, duration, "SUCCESS")
-
     try:
-        return _extract_json_block(text, "verified_picks"), None
+        picks = _extract_json_block(text, "verified_picks", list)
     except Exception as e:
-        logger.error("Verifier parsing failed: %s", type(e).__name__)
-        return [], f"Verifier output unparseable: {type(e).__name__}"
+        _log_parse_failure("Verifier", e, text)
+        err_msg = f"Verifier output unparseable: {type(e).__name__}"
+        await _save_trace(db, "MULTI", "VERIFIER", full_prompt, text, duration, "FAILED", err_msg)
+        return [], err_msg
+
+    await _save_trace(db, "MULTI", "VERIFIER", full_prompt, text, duration, "SUCCESS")
+    return picks, None
 
 
 async def _call_evaluator(
@@ -524,6 +662,7 @@ async def _call_evaluator(
             system_prompt=sys_prompt,
             label=f"Evaluator {pick_data.get('symbol', 'UNKNOWN')}",
             reasoning_level=reasoning_level,
+            required_tag="evaluation",
         )
     except Exception as e:
         duration = int((time.time() - start_time) * 1000)
@@ -542,10 +681,11 @@ async def _call_evaluator(
         raw_json = _extract_json_block(text, "evaluation")
         if not isinstance(raw_json, dict):
             parse_error = f"Evaluator output must be a JSON object, got {type(raw_json).__name__}"
+            _log_parse_failure("Evaluator", ValueError(parse_error), text)
         else:
             parsed_eval = raw_json
     except Exception as e:
-        logger.error("Evaluator parsing failed: %s", type(e).__name__)
+        _log_parse_failure("Evaluator", e, text)
         parse_error = f"Evaluator output unparseable: {type(e).__name__}"
 
     if parse_error:
@@ -657,7 +797,6 @@ async def run_loop_1_and_2(late: bool = False) -> str:
         proposed_picks, hunter_err = await _call_hunter(db, market_context)
         if hunter_err:
             logger.error(f"Loop 1 failed: {hunter_err}")
-            report_progress("job.ai_picks_morning", 100, f"Hunter failed: {hunter_err}")
             return f"error:{hunter_err}"
         if not proposed_picks:
             logger.info("Loop 1 found no valid setups today.")
@@ -668,7 +807,6 @@ async def run_loop_1_and_2(late: bool = False) -> str:
         verified_picks, verifier_err = await _call_verifier(db, proposed_picks, market_context)
         if verifier_err:
             logger.error(f"Loop 2 failed: {verifier_err}")
-            report_progress("job.ai_picks_morning", 100, f"Verifier failed: {verifier_err}")
             return f"error:{verifier_err}"
         if not verified_picks:
             logger.info("Loop 2 rejected all setups.")

@@ -251,6 +251,73 @@ async def get_job_status(job_key: str) -> Job | None:
         return result.scalar_one_or_none()
 
 
+async def reap_interrupted_job_state() -> dict[str, int]:
+    """Fail any execution or job left running by a previous process.
+
+    A hard kill bypasses shutdown hooks, so startup must reconcile state before
+    the orchestrator starts new work. Returns counts of reaped rows.
+    """
+    now = datetime.now(timezone.utc)
+    execution_count = 0
+    job_count = 0
+
+    async with AsyncSessionLocal() as db:
+        executions = (
+            await db.execute(
+                select(JobExecution).where(
+                    JobExecution.status == "running",
+                    JobExecution.completed_at.is_(None),
+                )
+            )
+        ).scalars().all()
+
+        for execution in executions:
+            started = execution.started_at
+            if started is not None and started.tzinfo is None:
+                started = started.replace(tzinfo=timezone.utc)
+            execution.status = "failed"
+            execution.completed_at = now
+            execution.progress_message = "Interrupted by app restart"
+            execution.error = "interrupted by app restart"
+            if started is not None:
+                execution.duration_seconds = max(0.0, (now - started).total_seconds())
+            try:
+                lines = json.loads(execution.log_lines or "[]")
+            except Exception:
+                lines = []
+            if not isinstance(lines, list):
+                lines = []
+            lines.append({
+                "timestamp": now.isoformat(),
+                "message": "Interrupted by app restart",
+                "level": "error",
+            })
+            execution.log_lines = json.dumps(lines[-500:])
+            execution_count += 1
+
+        jobs = (
+            await db.execute(select(Job).where(Job.status == "running"))
+        ).scalars().all()
+
+        for job in jobs:
+            job.status = "failed"
+            job.progress_percent = 0
+            job.progress_message = "Interrupted by app restart"
+            job.last_error = "interrupted by app restart"
+            job.updated_at = now
+            job_count += 1
+
+        await db.commit()
+
+    if execution_count or job_count:
+        logger.warning(
+            "Reaped interrupted job state: %d execution(s), %d job(s)",
+            execution_count,
+            job_count,
+        )
+    return {"executions": execution_count, "jobs": job_count}
+
+
 async def update_job_status(
     job_key: str,
     status: str,
@@ -274,7 +341,7 @@ async def update_job_status(
     if status in ("idle", "waiting") or last_completed:
         values["last_completed_at"] = last_completed if last_completed else now
 
-    if status in ("running", "idle", "waiting"):
+    if status in ("running", "idle"):
         if error is None:
             values["last_error"] = None
     if progress is not None:
@@ -345,7 +412,7 @@ def update_job_status_sync(
     if status in ("idle", "waiting") or last_completed:
         values["last_completed_at"] = last_completed if last_completed else now
 
-    if status in ("running", "idle", "waiting"):
+    if status in ("running", "idle"):
         if error is None:
             values["last_error"] = None
     if progress is not None:

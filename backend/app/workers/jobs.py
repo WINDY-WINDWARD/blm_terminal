@@ -48,9 +48,30 @@ from app.workers.cliproxy_update import run_cliproxy_update
 logger = logging.getLogger(__name__)
 
 
+async def _run_morning_job() -> None:
+    """Run the Hunter/Verifier loops and raise when they report a failure.
+
+    The loops keep their string/bool return contracts for the daemon code.
+    Manual triggers and catch-up runs need an exception so the runner records
+    a failed execution instead of marking the job successful.
+    """
+    from app.workers.ai_picks_worker import run_loop_1_and_2
+
+    outcome = await run_loop_1_and_2()
+    if outcome.startswith("error:"):
+        raise RuntimeError(outcome[len("error:"):])
+
+
+async def _run_evening_job() -> None:
+    """Run the Evaluator loop and raise when it reports a failure."""
+    from app.workers.ai_picks_worker import run_loop_3
+
+    if not await run_loop_3():
+        raise RuntimeError("Evaluator run failed")
+
+
 def register_all_jobs() -> None:
     """Register all background jobs with the job registry."""
-    from app.workers.ai_picks_worker import run_loop_1_and_2, run_loop_3
     from app.workers.workflow_scheduler import run_sweep_once
 
     jobs = [
@@ -272,7 +293,7 @@ def register_all_jobs() -> None:
             description="AI Picks Hunter/Verifier loop (Pre-market scan)",
             category="analytics",
             cron_expression="0 8 * * *",
-            callable=run_loop_1_and_2,
+            callable=_run_morning_job,
             is_async=True,
         ),
         JobDefinition(
@@ -281,7 +302,7 @@ def register_all_jobs() -> None:
             description="AI Picks Evaluator loop (Post-market review)",
             category="analytics",
             cron_expression="0 17 * * *",
-            callable=run_loop_3,
+            callable=_run_evening_job,
             is_async=True,
         ),
         JobDefinition(

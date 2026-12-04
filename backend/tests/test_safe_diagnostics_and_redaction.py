@@ -309,7 +309,11 @@ async def test_ai_picks_api_failure_redacts_credentials_in_logs_and_traces(caplo
 def test_ai_picks_job_execution_exception_redacts_credentials(caplog, monkeypatch):
     sentinel_pass = "SECRET_DB_PASSWORD_XYZ555"
 
-    monkeypatch.setattr("app.backgroundtasks._runtime._run_async", MagicMock(side_effect=Exception(f"DB connection failure: password={sentinel_pass}")))
+    def raise_after_closing(coro):
+        coro.close()
+        raise Exception(f"DB connection failure: password={sentinel_pass}")
+
+    monkeypatch.setattr("app.backgroundtasks._runtime._run_async", MagicMock(side_effect=raise_after_closing))
     status_updates = []
     monkeypatch.setattr(
         "app.jobs.runner.update_job_status_sync",

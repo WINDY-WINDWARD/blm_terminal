@@ -707,6 +707,9 @@ async def _run_openai_loop(
     idle_delta_deadline: float | None = None,
     total_stream_cap: float | None = None,
     reasoning_level: str | None = None,
+    response_validator: Callable[[str], bool] | None = None,
+    continuation_prompt: str | None = None,
+    max_continuations: int = 2,
 ) -> AsyncGenerator[str, None]:
     if not base_url:
         raise RuntimeError("No base_url provided to _run_openai_loop")
@@ -724,6 +727,8 @@ async def _run_openai_loop(
     )
     client = _get_shared_client()
     loop_started = time.monotonic()
+    max_continuations = max(0, min(max_continuations, 3))
+    continuation_count = 0
 
     for _iteration in range(max_iter):
         if _iteration + 1 == _ITERATION_WARNING_AT:
@@ -775,7 +780,9 @@ async def _run_openai_loop(
         assistant_msg: dict[str, Any] = {"role": "assistant", "content": turn_summary["content"] or None}
         if echoed_calls:
             assistant_msg["tool_calls"] = echoed_calls
-        messages.append(assistant_msg)
+        turn_content = turn_summary["content"] or ""
+        if assistant_msg["content"] is not None or echoed_calls:
+            messages.append(assistant_msg)
 
         if normalised:
             for ev in call_events:
@@ -791,6 +798,42 @@ async def _run_openai_loop(
                 })
             continue
 
+        if response_validator is None:
+            yield json.dumps({"type": "done"})
+            return
+
+        try:
+            valid_final = response_validator(turn_content)
+        except Exception as exc:
+            logger.warning("Final-answer validator raised %s", type(exc).__name__)
+            valid_final = False
+
+        if valid_final:
+            yield json.dumps({"type": "done"})
+            return
+
+        if continuation_count < max_continuations:
+            continuation_count += 1
+            logger.warning(
+                "Model returned a tool-call-free turn without the required final answer; "
+                "requesting continuation %s of %s",
+                continuation_count,
+                max_continuations,
+            )
+            messages.append({
+                "role": "user",
+                "content": continuation_prompt or "Continue and finish now.",
+            })
+            continue
+
+        yield json.dumps({
+            "type": "error",
+            "error_class": "FinalAnswerMissing",
+            "message": (
+                "Model did not produce a valid final answer after "
+                f"{max_continuations} continuation attempt(s)."
+            ),
+        })
         yield json.dumps({"type": "done"})
         return
 
@@ -869,6 +912,9 @@ async def stream_chat_completion(
     first_delta_deadline: float | None = None,
     idle_delta_deadline: float | None = None,
     reasoning_level: str | None = None,
+    response_validator: Callable[[str], bool] | None = None,
+    continuation_prompt: str | None = None,
+    max_continuations: int = 2,
 ) -> AsyncGenerator[str, None]:
     active_route_id = await resolve_active_route_id()
     qualified = model if is_route_model_id(model) else map_legacy_model_to_route(model, active_route_id)
@@ -970,6 +1016,9 @@ async def stream_chat_completion(
             idle_delta_deadline=idle_delta_deadline if idle_delta_deadline is not None else _IDLE_DELTA_DEADLINE,
             total_stream_cap=_TOTAL_STREAM_CAP,
             reasoning_level=effective_reasoning,
+            response_validator=response_validator,
+            continuation_prompt=continuation_prompt,
+            max_continuations=max_continuations,
         ))
 
     async def _first_event(stream):
