@@ -563,7 +563,11 @@ def _stub_stages(monkeypatch):
         return _fn
 
     monkeypatch.setattr(gap_fill, "find_daily_gap_dates", lambda: [])
-    monkeypatch.setattr(gap_fill, "_ticker_daily_gap_fill_sync", recorder("gap_fill"))
+    def fill(*args, **kwargs):
+        calls.append(("gap_fill", (args, kwargs)))
+        return 0
+
+    monkeypatch.setattr(gap_fill, "_ticker_daily_gap_fill_sync", fill)
     monkeypatch.setattr(backfill_mod, "_ticker_backfill_sync", recorder("backfill"))
     monkeypatch.setattr(ind_mod, "_ticker_indicators_sync", recorder("indicators"))
 
@@ -1199,7 +1203,7 @@ class TestReviewFollowups:
 
         # The failed symbol is the first one, so no later symbol may become
         # the resume checkpoint.
-        assert maintenance.get_maintenance_value("item") in (None, "")
+        assert maintenance.get_stage_item(4) in (None, "")
 
     def test_shutdown_leaves_state_pending(self, memory_db, monkeypatch):
         calls, maintenance = _stub_stages(monkeypatch)
@@ -1212,11 +1216,11 @@ class TestReviewFollowups:
 
     def test_filings_resume_checkpoint_is_used(self, memory_db, monkeypatch):
         calls, maintenance = _stub_stages(monkeypatch)
-        # Resume in the middle of stage 8: the checkpoint must survive
-        # _enter_stage(8) and be passed to the first fetch.
+        # Resume in the middle of stage 8: the checkpoint must survive and be
+        # passed to the first fetch.
         maintenance.set_maintenance_value("state", "pending")
         maintenance.set_maintenance_value("stage", "8")
-        maintenance.set_maintenance_value("item", "AAA")
+        maintenance.set_stage_item(8, "AAA")
         resumes: list = []
         responses = [(3, "BBB"), (0, None)]
 
@@ -1267,3 +1271,141 @@ class TestReviewFollowups:
 
         columns = {c["name"] for c in sa.inspect(engine).get_columns("ticker_scores")}
         assert {"price_asof", "frame_rows"} <= columns
+
+
+class TestSecondReviewRound:
+    def test_stage4_ignores_the_stage2_checkpoint(self, memory_db, monkeypatch):
+        from app.services import indicators as svc
+        from app.services.data_sync import maintenance
+
+        seen: list[str] = []
+        for symbol in ("AAA", "BBB", "CCC", "DDD"):
+            with memory_db.Session() as db:
+                db.add(_daily(symbol, date(2026, 3, 2)))
+                db.commit()
+
+        monkeypatch.setattr(
+            svc, "prepare_daily_indicator_updates", lambda s: seen.append(s) or []
+        )
+        monkeypatch.setattr(svc, "flush_daily_indicator_updates", lambda u: 0)
+        monkeypatch.setattr("app.jobs.runner.update_job_status_sync", lambda *a, **k: None)
+        # Stage 2 left its own checkpoint behind.
+        maintenance.set_stage_item(2, "CCC")
+        maintenance.set_maintenance_value("stage", "4")
+
+        maintenance._full_indicator_rebuild(4)
+
+        # Every symbol is rebuilt; stage 2's symbol must not skip AAA-C.
+        assert seen == ["AAA", "BBB", "CCC", "DDD"]
+
+    def test_remaining_gaps_leave_the_run_pending(self, memory_db, monkeypatch):
+        from app.services.data_sync import gap_fill, maintenance
+
+        calls, _ = _stub_stages(monkeypatch)
+        monkeypatch.setattr(gap_fill, "find_daily_gap_dates", lambda: [date(2026, 3, 2)])
+        monkeypatch.setattr(gap_fill, "_ticker_daily_gap_fill_sync", lambda: 3)
+        maintenance.set_maintenance_value("indicator_version", "2")
+
+        maintenance._ticker_maintenance_sync()
+
+        assert maintenance.get_maintenance_value("state") == "pending"
+        # A run with known gaps must not stamp the version.
+        assert maintenance.get_maintenance_value("version") in (None, "")
+        assert not any(name == "scores" for name, _ in calls)
+
+    def test_backfill_uses_the_full_window_for_short_history(self, monkeypatch):
+        from app.services import ticker_warehouse as tw
+
+        captured: list = []
+        monkeypatch.setattr(tw, "_symbol_last_date", lambda s: date(2026, 12, 11))
+        monkeypatch.setattr(tw, "_symbol_first_date", lambda s: date(2026, 11, 1))
+        monkeypatch.setattr(
+            tw, "_backfill_symbol_charting",
+            lambda symbol, days, from_date=None: captured.append((days, from_date)) or 0,
+        )
+        monkeypatch.setattr(
+            tw, "_backfill_symbol_equity_history", lambda symbol, days: 0
+        )
+
+        # 40 stored days cannot serve a 400-day portfolio request.
+        tw.backfill_symbol("AAA", days=400)
+        assert captured[-1] == (400, None)
+
+        # A long stored span keeps the cheap incremental fetch.
+        monkeypatch.setattr(tw, "_symbol_first_date", lambda s: date(2024, 1, 1))
+        tw.backfill_symbol("AAA", days=400)
+        days, from_date = captured[-1]
+        assert from_date == date(2026, 12, 9)
+
+    def test_empty_table_stamps_the_indicator_version(self, memory_db):
+        from app.services.data_sync import maintenance
+        from app.services.indicators import INDICATOR_VERSION
+
+        maintenance._full_indicator_rebuild(4)
+
+        assert (
+            maintenance.get_maintenance_value("indicator_version")
+            == str(INDICATOR_VERSION)
+        )
+        assert maintenance.get_maintenance_status()["required"] is (
+            maintenance.get_maintenance_status()["version"] < maintenance.MAINTENANCE_VERSION
+        )
+
+    def test_bhavcopy_empty_body_is_not_a_holiday(self, monkeypatch):
+        import pandas as pd
+        import pytest
+        from app.services import ticker_warehouse as tw
+
+        monkeypatch.setattr("nsepython.get_bhavcopy", lambda day: pd.DataFrame())
+
+        with pytest.raises(tw.BhavcopyUnavailable):
+            tw.bulk_update_via_bhavcopy("01-01-2026", strict=True)
+
+        # Non-strict callers keep the old zero return.
+        assert tw.bulk_update_via_bhavcopy("01-01-2026") == 0
+
+    async def test_stage_failure_status_policy(self, monkeypatch):
+        import app.jobs.runner as runner
+        import app.backgroundtasks._runtime as runtime
+        from app.orchestrator import Orchestrator, PipelineMode
+
+        statuses: list[tuple[str, str]] = []
+
+        async def fake_update(job_key, status, **kwargs):
+            statuses.append((job_key, status))
+
+        class _Event:
+            def is_set(self):
+                return False
+
+        monkeypatch.setattr(runner, "update_job_status", fake_update)
+        monkeypatch.setattr(runtime, "_is_job_enabled", lambda key: True)
+        monkeypatch.setattr(runtime, "_shutdown_event", _Event())
+
+        def boom():
+            raise RuntimeError("network down")
+
+        orch = Orchestrator()
+
+        await orch._run_stage(
+            PipelineMode.STARTUP,
+            "ticker_daily_update",
+            [("job.ticker_daily_update", boom, False)],
+            progress_start=0,
+            progress_end=10,
+            stage_label="2a/8",
+        )
+        # A stage that can use cached data stays idle.
+        assert ("job.ticker_daily_update", "idle") in statuses
+
+        statuses.clear()
+        await orch._run_stage(
+            PipelineMode.STARTUP,
+            "ticker_backfill",
+            [("job.ticker_backfill", boom, False)],
+            progress_start=0,
+            progress_end=10,
+            stage_label="2b/8",
+        )
+        # Missing history is a real failure.
+        assert ("job.ticker_backfill", "failed") in statuses

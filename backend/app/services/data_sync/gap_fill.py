@@ -209,8 +209,13 @@ def find_internal_gap_symbols(
     return flagged
 
 
-def _ticker_daily_gap_fill_sync() -> None:
-    """Fill missing daily sessions from bhavcopy, one date at a time."""
+def _ticker_daily_gap_fill_sync() -> int:
+    """Fill missing daily sessions from bhavcopy, one date at a time.
+
+    Returns the number of gap dates that still need a fill. Zero means the
+    window is closed. A non-zero value means the app stopped or a fetch
+    failed, so the caller must leave the run pending and try again later.
+    """
     from app.jobs.runner import update_job_status_sync
     from app.services.checkpoint_service import (
         clear_checkpoint,
@@ -234,7 +239,7 @@ def _ticker_daily_gap_fill_sync() -> None:
     if not gaps:
         clear_checkpoint(CHECKPOINT_TASK)
         update_job_status_sync(JOB_KEY, "idle", progress=100, message="No daily gaps")
-        return
+        return 0
 
     last_done, cursor_info = get_checkpoint(CHECKPOINT_TASK)
     resume_after: Optional[date] = None
@@ -248,6 +253,11 @@ def _ticker_daily_gap_fill_sync() -> None:
     total = len(gaps)
     completed = total - len(pending)
     written = 0
+    handled: set[date] = set()
+
+    def _remaining() -> int:
+        """Dates from this window that still need a fill."""
+        return len([d for d in pending if d not in handled])
 
     logger.info(
         "ticker_daily_gap_fill: %d gap date(s), %d pending after checkpoint %s",
@@ -264,7 +274,7 @@ def _ticker_daily_gap_fill_sync() -> None:
                 progress=int(completed / total * 100),
                 message=f"Gap fill paused after {target.isoformat()}",
             )
-            return
+            return _remaining()
 
         date_str = target.strftime("%d-%m-%Y")
         update_job_status_sync(
@@ -299,7 +309,7 @@ def _ticker_daily_gap_fill_sync() -> None:
                 progress=int(completed / total * 100),
                 message=f"Gap fill paused at {date_str}: fetch failed",
             )
-            return
+            return _remaining()
         if rows:
             written += rows
             logger.info("ticker_daily_gap_fill: %s wrote %d rows", date_str, rows)
@@ -311,6 +321,7 @@ def _ticker_daily_gap_fill_sync() -> None:
             )
 
         completed += 1
+        handled.add(target)
         set_checkpoint(CHECKPOINT_TASK, last_symbol=target.isoformat(), cursor_info=target.isoformat())
 
     clear_checkpoint(CHECKPOINT_TASK)
@@ -320,3 +331,4 @@ def _ticker_daily_gap_fill_sync() -> None:
         progress=100,
         message=f"Daily gap fill complete ({written} rows)",
     )
+    return 0

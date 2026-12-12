@@ -387,6 +387,14 @@ def _symbol_last_date(symbol: str) -> Optional[date]:
         ).scalar_one_or_none()
 
 
+def _symbol_first_date(symbol: str) -> Optional[date]:
+    """Return the oldest stored daily date for a symbol."""
+    with _get_session() as db:
+        return db.execute(
+            select(func.min(TickerDaily.date)).where(TickerDaily.symbol == symbol)
+        ).scalar_one_or_none()
+
+
 def backfill_symbol(
     symbol: str,
     days: int = DEFAULT_BACKFILL_DAYS,
@@ -398,9 +406,11 @@ def backfill_symbol(
     Primary: NSE charting API (deep history, single request).
     Fallback: nsepython.equity_history (legacy, chunked, ~11 month limit).
 
-    By default the request starts two days before the symbol's newest
-    stored date. This catches late revisions without re-downloading a
-    full year. Set ``deep_repair=True`` for a full history rebuild.
+    By default the request is incremental two days before the symbol's
+    newest stored date, but only when the stored span already covers the
+    requested window. A short history asks for the full ``days`` window,
+    because a two-day fetch would never reach the requested period.
+    Set ``deep_repair=True`` for a full history rebuild.
 
     Indicator writes are owned by the indicator stage. This function
     does not compute indicators.
@@ -412,7 +422,12 @@ def backfill_symbol(
     if not deep_repair:
         last = _symbol_last_date(symbol)
         if last is not None:
-            from_date = last - timedelta(days=2)
+            first = _symbol_first_date(symbol)
+            span_days = (last - first).days if first is not None else 0
+            # Only an incremental fetch when the stored span reaches back
+            # far enough. Portfolio callers ask for 400-1200 days.
+            if span_days >= days:
+                from_date = last - timedelta(days=2)
 
     # Try charting API first — deep history in one shot
     rows = _backfill_symbol_charting(symbol, days, from_date=from_date)
@@ -421,6 +436,15 @@ def backfill_symbol(
 
     # Fallback to legacy equity_history
     return _backfill_symbol_equity_history(symbol, days if from_date is None else 30)
+
+
+class BhavcopyUnavailable(RuntimeError):
+    """The bhavcopy body could not be parsed into a data frame.
+
+    A transport error or an HTML error page looks like an empty result.
+    Only this exception separates that case from a real file with no EQ
+    rows, so the gap fill never stores a broken fetch as a holiday.
+    """
 
 
 def bulk_update_via_bhavcopy(date_str: str, strict: bool = False) -> int:
@@ -448,9 +472,24 @@ def bulk_update_via_bhavcopy(date_str: str, strict: bool = False) -> int:
 
     if df.empty:
         logger.warning(f"bulk_update_via_bhavcopy: empty result for {date_str}")
+        if strict:
+            # An empty frame is not a published file. A holiday raises a 404
+            # before this point. Treat an empty body as a failed fetch.
+            raise BhavcopyUnavailable(f"empty bhavcopy body for {date_str}")
         return 0
 
     df.columns = df.columns.str.strip()
+    required = {"SYMBOL", "SERIES", "OPEN_PRICE", "CLOSE_PRICE"}
+    missing = required - set(df.columns)
+    if missing:
+        logger.warning(
+            "bulk_update_via_bhavcopy: %s missing columns %s", date_str, sorted(missing)
+        )
+        if strict:
+            raise BhavcopyUnavailable(
+                f"bhavcopy for {date_str} lacks columns {sorted(missing)}"
+            )
+        return 0
     df["SERIES"] = df["SERIES"].str.strip()
     df = df[df["SERIES"] == TICKER_SERIES_FILTER].copy()
 

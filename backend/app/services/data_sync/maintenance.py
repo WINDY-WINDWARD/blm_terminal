@@ -125,6 +125,7 @@ def _int_value(key: str, default: int = 0) -> int:
 
 def get_maintenance_status() -> dict:
     """Return the current maintenance state for the API and the UI."""
+    stage = _int_value("stage")
     return {
         "version": _int_value("version"),
         "current_version": MAINTENANCE_VERSION,
@@ -134,8 +135,8 @@ def get_maintenance_status() -> dict:
             or _int_value("indicator_version") < INDICATOR_VERSION
         ),
         "state": get_maintenance_value("state") or "pending",
-        "stage": _int_value("stage"),
-        "item": get_maintenance_value("item"),
+        "stage": stage,
+        "item": get_stage_item(stage) if stage else None,
         "attempts": _int_value("attempts"),
         "message": get_maintenance_value("message"),
         "notice": get_maintenance_value("notice"),
@@ -154,11 +155,24 @@ def _progress_text(stage: int, text: str) -> None:
     set_maintenance_value("message", f"Stage {stage}/9: {text}")
 
 
+def _stage_item_key(stage: int) -> str:
+    """Checkpoint key for one stage.
+
+    Every stage keeps its own symbol checkpoint. Stage 2 and stage 4 both
+    walk symbols, so a shared key would let one stage skip the other's work.
+    """
+    return f"maintenance.item.{stage}"
+
+
+def get_stage_item(stage: int) -> Optional[str]:
+    return get_maintenance_value(_stage_item_key(stage))
+
+
+def set_stage_item(stage: int, value: Optional[str]) -> None:
+    set_maintenance_value(_stage_item_key(stage), value)
+
+
 def _enter_stage(stage: int) -> None:
-    # Keep the checkpoint when a failed stage resumes. Clear it on a fresh
-    # entry so a stale symbol from an earlier stage cannot skip work.
-    if _int_value("stage") != stage:
-        set_maintenance_value("item", "")
     set_maintenance_value("stage", str(stage))
 
 
@@ -391,9 +405,11 @@ def _full_indicator_rebuild(stage: int) -> None:
             ).scalars().all()
         )
     if not symbols:
+        # An empty warehouse must not keep maintenance required forever.
+        set_maintenance_value("indicator_version", str(INDICATOR_VERSION))
         return
 
-    last_item = get_maintenance_value("item")
+    last_item = get_stage_item(stage)
     start = 0
     if last_item and last_item in symbols:
         start = symbols.index(last_item) + 1
@@ -423,7 +439,7 @@ def _full_indicator_rebuild(stage: int) -> None:
                 ) from exc
         # Never move the checkpoint past a failed symbol.
         if not checkpoint_blocked and (index % 25 == 0 or index == total - 1):
-            set_maintenance_value("item", symbol)
+            set_stage_item(stage, symbol)
         if index % 25 == 0 or index == total - 1:
             start_pct, end_pct = _STAGE_PROGRESS[stage]
             pct = start_pct + int((index + 1) / total * (end_pct - start_pct))
@@ -482,7 +498,9 @@ def _ticker_maintenance_sync() -> None:
         # rebuild on the next start.
         history_repaired = get_maintenance_value("history_repaired") == "1"
 
-        # Stage 1 — bulk bhavcopy gap fill for missing sessions.
+        # Stage 1 — bulk bhavcopy gap fill for missing sessions. A long
+        # absence needs more than one capped pass, so keep filling until the
+        # window closes, the app stops, or a fetch fails.
         if not _stage_already_done(current_stage, 1):
             _enter_stage(1)
             _progress_text(1, "filling daily gaps")
@@ -491,13 +509,37 @@ def _ticker_maintenance_sync() -> None:
             if gaps_before:
                 history_repaired = True
                 set_maintenance_value("history_repaired", "1")
-            gap_fill._ticker_daily_gap_fill_sync()
+            remaining = 0
+            for _round in range(12):
+                remaining = gap_fill._ticker_daily_gap_fill_sync()
+                if remaining == 0 or _shutdown_requested():
+                    break
+                if not gap_fill.find_daily_gap_dates():
+                    remaining = 0
+                    break
+            if remaining:
+                # Gaps remain, so this run is not finished. Keep the state
+                # pending and let the next start continue from the checkpoint.
+                set_maintenance_value("state", "pending")
+                set_maintenance_value(
+                    "message",
+                    f"Gap fill paused with {remaining} date(s) left",
+                )
+                set_stage_item(1, "")
+                update_job_status_sync(
+                    JOB_KEY,
+                    "waiting",
+                    progress=0,
+                    message=f"Gap fill paused with {remaining} date(s) left"[:128],
+                )
+                return
+            set_stage_item(1, "")
             set_maintenance_value("stage", "2")
 
         # Stage 2 — residual per-symbol backfill, then internal gap repair.
         if not _stage_already_done(current_stage, 2):
-            # _enter_stage clears the item, so read the resume point first.
-            gap_resume = get_maintenance_value("item") if current_stage >= 2 else None
+            # Stage 2 owns its own checkpoint key.
+            gap_resume = get_stage_item(2) if current_stage >= 2 else None
             _enter_stage(2)
             _progress_text(2, "backfilling residual symbols")
             _ticker_backfill_sync()
@@ -516,7 +558,7 @@ def _ticker_maintenance_sync() -> None:
                     logger.warning(
                         "maintenance: internal gap repair failed for %s: %s", symbol, exc
                     )
-                set_maintenance_value("item", symbol)
+                set_stage_item(2, symbol)
             logger.info(
                 "maintenance: repaired %d/%d internal-gap symbol(s)",
                 repaired,
@@ -525,6 +567,7 @@ def _ticker_maintenance_sync() -> None:
             if repaired:
                 history_repaired = True
                 set_maintenance_value("history_repaired", "1")
+            set_stage_item(2, "")
             set_maintenance_value("stage", "3")
 
         # Stage 3 — indicators for new or null rows.
@@ -581,7 +624,7 @@ def _ticker_maintenance_sync() -> None:
 
         # Stage 8 — corporate filings and the future-news guard.
         if not _stage_already_done(current_stage, 8):
-            filings_resume = get_maintenance_value("item")
+            filings_resume = get_stage_item(8)
             _enter_stage(8)
             _progress_text(8, "syncing filings and news dates")
             while True:
@@ -590,11 +633,12 @@ def _ticker_maintenance_sync() -> None:
                     return
                 fetched, last = sync_watchlist_filings(resume_after=filings_resume)
                 if last:
-                    set_maintenance_value("item", last)
+                    set_stage_item(8, last)
                 if fetched == 0 or last is None:
                     break
                 filings_resume = last
             guard_future_news()
+            set_stage_item(8, "")
             set_maintenance_value("stage", "9")
 
         # Stage 9 — one catch-up alert scan and the read-only notice.
@@ -635,6 +679,8 @@ def _ticker_maintenance_sync() -> None:
         set_maintenance_value("version", str(MAINTENANCE_VERSION))
         set_maintenance_value("state", "done")
         set_maintenance_value("stage", "9")
+        for _stage_no in range(1, 10):
+            set_stage_item(_stage_no, "")
         set_maintenance_value("item", "")
         set_maintenance_value("attempts", "0")
         set_maintenance_value("history_repaired", "")
