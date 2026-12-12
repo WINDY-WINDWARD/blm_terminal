@@ -76,7 +76,7 @@ def ticker_daily_update_worker() -> None:
         _startup_pipeline_done,
         _wait_for_startup_event,
     )
-    from app.jobs.runner import update_job_status_sync
+    from app.jobs.runner import mark_job_failed_sync, update_job_status_sync
     from app.services.data_sync.daily import _ticker_daily_update_sync
 
     logger.info("ticker_daily_update_worker: started")
@@ -115,6 +115,9 @@ def ticker_daily_update_worker() -> None:
                     _ticker_daily_update_sync()
                     from app.jobs.runner import mark_job_success_sync
                     mark_job_success_sync("job.ticker_daily_update")
+                except Exception as exc:
+                    logger.exception("ticker_daily_update_worker: run failed")
+                    mark_job_failed_sync("job.ticker_daily_update", f"Daily update failed: {exc}", exc)
                 finally:
                     _pipeline_idle.set()
 

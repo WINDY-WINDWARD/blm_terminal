@@ -158,7 +158,7 @@ def reconcile_scores(
 
     with _SyncSessionLocal() as db:
         score_stmt = select(TickerScore)
-        if symbols:
+        if symbols is not None:
             score_stmt = score_stmt.where(TickerScore.symbol.in_(symbols))
         scores = list(db.execute(score_stmt).scalars().all())
 

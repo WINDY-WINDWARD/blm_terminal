@@ -268,6 +268,8 @@ def _backfill_symbol_charting(
                     "value": stmt.excluded.value,
                     "source": stmt.excluded.source,
                     "created_at": stmt.excluded.created_at,
+                    # A revised candle invalidates every later indicator.
+                    "indicators_updated_at": None,
                 },
             )
             db.execute(stmt)
@@ -366,6 +368,8 @@ def _backfill_symbol_equity_history(symbol: str, days: int) -> int:
                     "value": stmt.excluded.value,
                     "source": stmt.excluded.source,
                     "created_at": stmt.excluded.created_at,
+                    # A revised candle invalidates every later indicator.
+                    "indicators_updated_at": None,
                 },
             )
             db.execute(stmt)
@@ -492,6 +496,8 @@ def bulk_update_via_bhavcopy(date_str: str, strict: bool = False) -> int:
                     "value": stmt.excluded.value,
                     "source": stmt.excluded.source,
                     "created_at": stmt.excluded.created_at,
+                    # A revised candle invalidates every later indicator.
+                    "indicators_updated_at": None,
                 },
             )
             db.execute(stmt)
@@ -577,6 +583,8 @@ def update_symbol_today(symbol: str, target_date: Optional[date] = None) -> int:
                 "value": stmt.excluded.value,
                 "source": stmt.excluded.source,
                 "created_at": stmt.excluded.created_at,
+                # A revised candle invalidates every later indicator.
+                "indicators_updated_at": None,
             },
         )
         db.execute(stmt)

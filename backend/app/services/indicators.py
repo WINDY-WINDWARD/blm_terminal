@@ -690,10 +690,20 @@ def _build_indicator_updates(rows, pending_only: bool) -> list[dict]:
 
     indicator_rows = _compute_series_indicators(closes, highs, lows, volumes)
 
+    first_pending = None
+    if pending_only:
+        for index, row in enumerate(rows):
+            stamp = row.indicators_updated_at
+            if stamp is None or stamp.date() < row.date:
+                first_pending = index
+                break
+
     updates: list[dict] = []
-    for row, ind in zip(rows, indicator_rows):
-        if pending_only and row.indicators_updated_at is not None:
-            if row.indicators_updated_at.date() >= row.date:
+    for index, (row, ind) in enumerate(zip(rows, indicator_rows)):
+        if pending_only:
+            # A revised candle changes every later value, so rewrite from
+            # the first pending row to the end of the series.
+            if first_pending is None or index < first_pending:
                 continue
         updates.append({
             "id":                   row.id,

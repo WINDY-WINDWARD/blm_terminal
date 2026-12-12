@@ -123,41 +123,41 @@ def find_daily_gap_dates(
 ) -> list[date]:
     """Return sessions that need a bhavcopy fill, oldest first.
 
-    Two kinds are selected:
-
-    - weekday sessions after the latest stored session, newest ``lookback``
-      at most, minus known empty (holiday) files and today's unpublished file;
-    - partial sessions inside the last ``PARTIAL_LOOKBACK_DAYS`` days.
+    Every ready weekday in the last ``PARTIAL_LOOKBACK_DAYS`` days is
+    compared with the stored row count. A date is selected when fewer than
+    ``min_rows`` rows are stored, so a completely missing session (zero
+    rows) is selected like a partial one. Dates before the first stored
+    session are not gaps, because the history may simply start later.
+    Known empty (holiday) files and today's unpublished file are skipped.
+    At most ``lookback`` dates are returned, oldest first, so the window
+    advances run by run.
     """
     today = date.today()
+    window_start = today - timedelta(days=PARTIAL_LOOKBACK_DAYS)
     with _SyncSessionLocal() as db:
-        latest = db.execute(select(func.max(TickerDaily.date))).scalar()
+        first_date = db.execute(select(func.min(TickerDaily.date))).scalar()
         rows = db.execute(
             select(TickerDaily.date, func.count(TickerDaily.symbol))
-            .where(TickerDaily.date >= today - timedelta(days=PARTIAL_LOOKBACK_DAYS))
+            .where(TickerDaily.date >= window_start)
             .group_by(TickerDaily.date)
         ).all()
     counts = {d: int(n) for d, n in rows}
     empty = _load_empty_dates()
 
-    missing: list[date] = []
-    for day in recent_weekdays(lookback, end=today):
-        if day in empty or not _bhavcopy_ready(day):
-            continue
-        if latest is not None and day <= latest:
-            continue
-        missing.append(day)
-    missing = sorted(missing)[-lookback:]
+    covered_start = window_start
+    if first_date is not None and first_date > window_start:
+        covered_start = first_date
 
-    partial = [
-        d
-        for d, n in counts.items()
-        if 0 < n < min_rows
-        and d.weekday() < 5
-        and d not in empty
-        and _bhavcopy_ready(d)
+    candidates = [
+        day
+        for day in recent_weekdays(PARTIAL_LOOKBACK_DAYS, end=today)
+        if day >= covered_start
+        and day.weekday() < 5
+        and day not in empty
+        and _bhavcopy_ready(day)
+        and counts.get(day, 0) < min_rows
     ]
-    return sorted(set(missing) | set(partial))
+    return sorted(candidates)[:lookback]
 
 
 def find_internal_gap_symbols(
@@ -273,23 +273,42 @@ def _ticker_daily_gap_fill_sync() -> None:
             progress=int(completed / total * 100),
             message=f"Filling daily gap {date_str} ({completed + 1}/{total})",
         )
-        try:
-            rows = ticker_warehouse.bulk_update_via_bhavcopy(date_str, strict=True)
-        except Exception as exc:
-            logger.warning("ticker_daily_gap_fill: %s failed: %s", date_str, exc)
-            rows = None
+        rows = None
+        for attempt in (1, 2):
+            try:
+                rows = ticker_warehouse.bulk_update_via_bhavcopy(date_str, strict=True)
+                break
+            except Exception as exc:
+                if "404" in str(exc):
+                    # No file for this date means a holiday, not a failure.
+                    rows = 0
+                    break
+                logger.warning(
+                    "ticker_daily_gap_fill: %s attempt %d failed: %s",
+                    date_str,
+                    attempt,
+                    exc,
+                )
+                rows = None
 
+        if rows is None:
+            # Do not move the checkpoint past a date that was never filled.
+            update_job_status_sync(
+                JOB_KEY,
+                "paused",
+                progress=int(completed / total * 100),
+                message=f"Gap fill paused at {date_str}: fetch failed",
+            )
+            return
         if rows:
             written += rows
             logger.info("ticker_daily_gap_fill: %s wrote %d rows", date_str, rows)
-        elif rows == 0:
+        else:
             _record_empty_date(target)
             logger.info(
                 "ticker_daily_gap_fill: %s returned 0 rows (holiday or missing file)",
                 date_str,
             )
-        else:
-            logger.info("ticker_daily_gap_fill: %s request failed, will retry", date_str)
 
         completed += 1
         set_checkpoint(CHECKPOINT_TASK, last_symbol=target.isoformat(), cursor_info=target.isoformat())

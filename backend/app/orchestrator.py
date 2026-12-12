@@ -298,8 +298,11 @@ class Orchestrator:
                                                 last_success=datetime.now(timezone.utc))
                 except Exception as e:
                     logger.warning("Orchestrator [%s] Stage %s error (proceeding with local cached data): %s", mode.value, stage_name, e)
-                    await update_job_status(job_key, "idle", progress=100,
-                                            message=f"{stage_name} skipped due to network/sync error")
+                    if not preserve_status:
+                        # Never hide a failure behind an idle status.
+                        await update_job_status(job_key, "failed", progress=0,
+                                                message=f"{stage_name} failed: {e}"[:128],
+                                                error=str(e)[:400])
             else:
                 await update_job_status(job_key, "idle", progress=100,
                                         message=f"Disabled — skipped by orchestrator")

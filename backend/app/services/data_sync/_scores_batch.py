@@ -12,7 +12,6 @@ from sqlalchemy.orm import aliased
 from app.database import _SyncSessionLocal
 from app.models.ticker import TickerDaily
 from app.services.data_sync.score_integrity import (
-    TRADING_DAYS,
     clean_frame,
     compute_symbol_returns,
 )

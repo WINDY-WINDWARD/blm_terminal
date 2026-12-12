@@ -86,8 +86,6 @@ def _ticker_scores_sync() -> None:
         logger.info("ticker_scores_sync: loading last 252 candles for %d symbols", universe_size)
         update_job_status_sync("job.ticker_scores", "running", progress=10, message=f"Loading candle data for {universe_size} symbols...")
 
-        from app.services.data_sync._scores_batch import _process_symbol_batch
-
         BATCH = 500
         per_symbol: dict[str, dict] = {}
         anchor_misses = 0
@@ -187,9 +185,12 @@ def _ticker_scores_sync() -> None:
 
         update_job_status_sync("job.ticker_scores", "running", progress=95, message="Reconciling scores against stored prices...")
         # Grade only the rows written in this run. Stale rows for symbols
-        # the writer no longer covers must not pin the gate forever.
-        reconciliation = reconcile_scores(
-            calendar=calendar, symbols=[r["symbol"] for r in results]
+        # the writer no longer covers must not pin the gate forever, and an
+        # empty run (shutdown before any batch) grades nothing.
+        reconciliation = (
+            reconcile_scores(calendar=calendar, symbols=[r["symbol"] for r in results])
+            if results
+            else {"ok": True, "mismatch_count": 0, "max_delta": 0.0}
         )
         if not reconciliation["ok"]:
             message = (

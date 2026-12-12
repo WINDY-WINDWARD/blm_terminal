@@ -24,10 +24,10 @@ shows a read-only notice. The next successful start resets the counter.
 from __future__ import annotations
 
 import logging
-from datetime import date, datetime, timedelta
+from datetime import datetime, timedelta
 from typing import Optional
 
-from sqlalchemy import delete, func, select, update
+from sqlalchemy import delete, select, update
 from sqlalchemy.dialects.sqlite import insert as sqlite_insert
 
 from app.database import _SyncSessionLocal
@@ -62,6 +62,7 @@ STATE_KEYS = {
     "app_version": "maintenance.app_version",
     "force_retry": "maintenance.force_retry",
     "history_repaired": "maintenance.history_repaired",
+    "rebuild_failures": "maintenance.rebuild_failures",
 }
 
 # Stage boundaries as (start, end) percent of the job progress bar.
@@ -127,7 +128,11 @@ def get_maintenance_status() -> dict:
     return {
         "version": _int_value("version"),
         "current_version": MAINTENANCE_VERSION,
-        "required": _int_value("version") < MAINTENANCE_VERSION,
+        # An indicator formula bump alone must start maintenance too.
+        "required": (
+            _int_value("version") < MAINTENANCE_VERSION
+            or _int_value("indicator_version") < INDICATOR_VERSION
+        ),
         "state": get_maintenance_value("state") or "pending",
         "stage": _int_value("stage"),
         "item": get_maintenance_value("item"),
@@ -159,6 +164,16 @@ def _enter_stage(stage: int) -> None:
 
 def _stage_already_done(current_stage: int, stage: int) -> bool:
     return current_stage > stage
+
+
+def _shutdown_requested() -> bool:
+    """True when the app is stopping, so the run can resume next start."""
+    try:
+        from app.backgroundtasks._runtime import _shutdown_event
+
+        return _shutdown_event.is_set()
+    except Exception:
+        return False
 
 
 # ---------------------------------------------------------------------------
@@ -208,7 +223,7 @@ def reset_for_new_app_version(version: Optional[str] = None) -> bool:
     if get_maintenance_value(APP_VERSION_KEY) == version:
         return False
     set_maintenance_value(APP_VERSION_KEY, version)
-    if get_maintenance_value("state") != "failed":
+    if get_maintenance_value("state") not in ("failed", "pending", "running"):
         return False
     set_maintenance_value("state", "pending")
     set_maintenance_value("attempts", "0")
@@ -232,28 +247,49 @@ def recompute_52w_ranges() -> int:
 
     sql = text(
         """
-        SELECT symbol, MAX(high) AS high_52w, MIN(low) AS low_52w
-        FROM (
-            SELECT symbol, high, low,
+        WITH windowed AS (
+            SELECT symbol, date, high, low,
                    ROW_NUMBER() OVER (PARTITION BY symbol ORDER BY date DESC) AS rn
             FROM ticker_daily
-            WHERE close IS NOT NULL AND close > 0
+            WHERE close IS NOT NULL AND close > 0 AND series = 'EQ'
+        ),
+        ranked AS (
+            SELECT symbol, date, high, low,
+                   ROW_NUMBER() OVER (
+                       PARTITION BY symbol ORDER BY high DESC, date DESC
+                   ) AS hi_rn,
+                   ROW_NUMBER() OVER (
+                       PARTITION BY symbol ORDER BY low ASC, date DESC
+                   ) AS lo_rn
+            FROM windowed
+            WHERE rn <= 252
         )
-        WHERE rn <= 252
+        SELECT symbol, MAX(high) AS high_52w, MIN(low) AS low_52w,
+               MAX(CASE WHEN hi_rn = 1 THEN date END) AS high_date,
+               MAX(CASE WHEN lo_rn = 1 THEN date END) AS low_date
+        FROM ranked
         GROUP BY symbol
         """
     )
     now = datetime.now()
+
+    def _as_datetime(value):
+        if value is None or isinstance(value, datetime):
+            return value
+        return datetime(value.year, value.month, value.day)
+
     updated = 0
     with _SyncSessionLocal() as db:
         rows = db.execute(sql).all()
-        for symbol, high_52w, low_52w in rows:
+        for symbol, high_52w, low_52w, high_date, low_date in rows:
             result = db.execute(
                 update(StockUniverse)
                 .where(StockUniverse.symbol == symbol)
                 .values(
                     high_52w=high_52w,
                     low_52w=low_52w,
+                    high_52w_date=_as_datetime(high_date),
+                    low_52w_date=_as_datetime(low_date),
                     high_52w_updated_at=now,
                 )
             )
@@ -363,17 +399,32 @@ def _full_indicator_rebuild(stage: int) -> None:
         start = symbols.index(last_item) + 1
 
     total = len(symbols)
-    failures = 0
+    failures = _int_value("rebuild_failures")
+    # The allowance stays below the symbol count so a small database
+    # cannot stamp the version while every symbol fails.
+    allowed = min(max(10, total // 100), total - 1)
+    checkpoint_blocked = False
     for index in range(start, total):
+        if _shutdown_requested():
+            logger.info("maintenance: indicator rebuild paused at shutdown")
+            return
         symbol = symbols[index]
         try:
             updates = svc_indicators.prepare_daily_indicator_updates(symbol)
             svc_indicators.flush_daily_indicator_updates(updates)
         except Exception as exc:
             failures += 1
+            checkpoint_blocked = True
+            set_maintenance_value("rebuild_failures", str(failures))
             logger.warning("maintenance: indicator rebuild failed for %s: %s", symbol, exc)
-        if index % 25 == 0 or index == total - 1:
+            if failures > allowed:
+                raise RuntimeError(
+                    f"indicator rebuild failed for {failures} symbol(s) (limit {allowed})"
+                ) from exc
+        # Never move the checkpoint past a failed symbol.
+        if not checkpoint_blocked and (index % 25 == 0 or index == total - 1):
             set_maintenance_value("item", symbol)
+        if index % 25 == 0 or index == total - 1:
             start_pct, end_pct = _STAGE_PROGRESS[stage]
             pct = start_pct + int((index + 1) / total * (end_pct - start_pct))
             from app.jobs.runner import update_job_status_sync
@@ -386,14 +437,8 @@ def _full_indicator_rebuild(stage: int) -> None:
             )
             set_maintenance_value("message", f"Stage {stage}/9: indicators {index + 1}/{total}")
 
-    # A systemic failure must not advance the version. A few bad symbols
-    # are reported and do not block the repair forever.
-    allowed = max(10, total // 100)
-    if failures > allowed:
-        raise RuntimeError(
-            f"indicator rebuild failed for {failures}/{total} symbols"
-        )
     set_maintenance_value("indicator_version", str(INDICATOR_VERSION))
+    set_maintenance_value("rebuild_failures", "0")
     if failures:
         logger.warning(
             "maintenance: indicator rebuild skipped %d/%d symbol(s)", failures, total
@@ -425,10 +470,9 @@ def _ticker_maintenance_sync() -> None:
         )
         return
 
-    attempts = status["attempts"] + 1
+    attempts = status["attempts"]
     current_stage = status["stage"] if status["state"] in ("pending", "running", "failed") else 0
     set_maintenance_value("state", "running")
-    set_maintenance_value("attempts", str(attempts))
     set_maintenance_value("notice", "")
     set_maintenance_value("message", "Data maintenance starting")
     update_job_status_sync(JOB_KEY, "running", progress=0, message="Data maintenance starting")
@@ -537,9 +581,19 @@ def _ticker_maintenance_sync() -> None:
 
         # Stage 8 — corporate filings and the future-news guard.
         if not _stage_already_done(current_stage, 8):
+            filings_resume = get_maintenance_value("item")
             _enter_stage(8)
             _progress_text(8, "syncing filings and news dates")
-            sync_watchlist_filings(resume_after=get_maintenance_value("item"))
+            while True:
+                if _shutdown_requested():
+                    set_maintenance_value("state", "pending")
+                    return
+                fetched, last = sync_watchlist_filings(resume_after=filings_resume)
+                if last:
+                    set_maintenance_value("item", last)
+                if fetched == 0 or last is None:
+                    break
+                filings_resume = last
             guard_future_news()
             set_maintenance_value("stage", "9")
 
@@ -567,6 +621,17 @@ def _ticker_maintenance_sync() -> None:
                 )
             set_maintenance_value("stage", "9")
 
+        if _shutdown_requested():
+            set_maintenance_value("state", "pending")
+            set_maintenance_value("message", "Data maintenance paused at shutdown")
+            update_job_status_sync(
+                JOB_KEY,
+                "waiting",
+                progress=0,
+                message="Data maintenance paused at shutdown",
+            )
+            return
+
         set_maintenance_value("version", str(MAINTENANCE_VERSION))
         set_maintenance_value("state", "done")
         set_maintenance_value("stage", "9")
@@ -578,6 +643,8 @@ def _ticker_maintenance_sync() -> None:
         logger.info("maintenance: complete")
     except Exception as exc:
         logger.exception("maintenance: stage failed")
+        attempts += 1
+        set_maintenance_value("attempts", str(attempts))
         if attempts >= MAX_ATTEMPTS:
             notice = (
                 "Data maintenance failed after three starts. "

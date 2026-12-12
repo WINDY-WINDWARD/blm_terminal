@@ -29,6 +29,9 @@ def upgrade() -> None:
 
 
 def downgrade() -> None:
+    existing = {c["name"] for c in sa.inspect(op.get_bind()).get_columns("ticker_scores")}
     with op.batch_alter_table('ticker_scores', schema=None) as batch_op:
-        batch_op.drop_column('frame_rows')
-        batch_op.drop_column('price_asof')
+        if 'frame_rows' in existing:
+            batch_op.drop_column('frame_rows')
+        if 'price_asof' in existing:
+            batch_op.drop_column('price_asof')

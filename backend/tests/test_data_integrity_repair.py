@@ -249,7 +249,44 @@ class TestGapSelection:
 
         gaps = gap_fill.find_daily_gap_dates(lookback=5)
 
-        assert gaps == sorted(gap_fill.recent_weekdays(5))
+        # Oldest first, so the cap advances through the whole window. The
+        # window is calendar days, not a weekday count.
+        window_start = date.today() - timedelta(days=gap_fill.PARTIAL_LOOKBACK_DAYS)
+        window = [d for d in gap_fill.recent_weekdays(90) if d >= window_start]
+        assert gaps == sorted(window)[:5]
+
+    def test_find_daily_gap_dates_selects_fully_missing_middle_session(
+        self, memory_db
+    ):
+        from app.services.data_sync import gap_fill
+
+        candidates = gap_fill.recent_weekdays(10)
+        with memory_db.Session() as db:
+            for index, day in enumerate(candidates):
+                if index == 2:
+                    continue
+                for i in range(3):
+                    db.add(_daily(f"SYM{i}", day))
+            db.commit()
+
+        gaps = gap_fill.find_daily_gap_dates(lookback=5, min_rows=3)
+
+        assert gaps == [candidates[2]]
+
+    def test_find_daily_gap_dates_caps_a_long_absence_oldest_first(self, memory_db):
+        from app.services.data_sync import gap_fill
+
+        candidates = gap_fill.recent_weekdays(21)
+        with memory_db.Session() as db:
+            for i in range(3):
+                db.add(_daily(f"SYM{i}", candidates[20]))
+            db.commit()
+
+        gaps = gap_fill.find_daily_gap_dates(lookback=10, min_rows=3)
+
+        # Ten of the twenty missing sessions, the oldest, so the next run
+        # continues from a later date.
+        assert gaps == sorted(candidates[10:20])
 
     def test_gap_fill_keeps_failed_fetch_out_of_empty_dates(
         self, memory_db, monkeypatch
@@ -259,15 +296,21 @@ class TestGapSelection:
         from app.services import ticker_warehouse
 
         d1, d2 = date(2026, 3, 2), date(2026, 3, 3)
+        saved: list[str] = []
+        cleared: list[str] = []
         monkeypatch.setattr(gap_fill, "find_daily_gap_dates", lambda: [d1, d2])
         monkeypatch.setattr(checkpoint, "get_checkpoint", lambda task: (None, None))
-        monkeypatch.setattr(checkpoint, "set_checkpoint", lambda *a, **k: None)
-        monkeypatch.setattr(checkpoint, "clear_checkpoint", lambda task: None)
+        monkeypatch.setattr(
+            checkpoint,
+            "set_checkpoint",
+            lambda task, last_symbol=None, cursor_info=None: saved.append(last_symbol),
+        )
+        monkeypatch.setattr(checkpoint, "clear_checkpoint", lambda task: cleared.append(task))
 
         def fetch(day, strict=False):
             # A failed request must raise under strict=True. A real empty
             # bhavcopy file returns 0 without an error.
-            if day == d1.strftime("%d-%m-%Y") and strict:
+            if day == d2.strftime("%d-%m-%Y") and strict:
                 raise RuntimeError("network down")
             return 0
 
@@ -278,7 +321,12 @@ class TestGapSelection:
 
         gap_fill._ticker_daily_gap_fill_sync()
 
-        assert gap_fill._load_empty_dates() == {d2}
+        # Only the real empty file is remembered as a holiday.
+        assert gap_fill._load_empty_dates() == {d1}
+        # A failed fetch must not advance the checkpoint past that date,
+        # and the checkpoint must survive for the next run.
+        assert saved == [d1.isoformat()]
+        assert cleared == []
 
     def test_bhavcopy_ready_waits_for_market_close(self):
         from app.services.data_sync.gap_fill import _bhavcopy_ready
@@ -631,8 +679,10 @@ class TestMaintenanceState:
             _ticker_maintenance_sync,
             set_maintenance_value,
         )
+        from app.services.indicators import INDICATOR_VERSION
 
         set_maintenance_value("version", "1")
+        set_maintenance_value("indicator_version", str(INDICATOR_VERSION))
         set_maintenance_value("state", "done")
         statuses = []
         monkeypatch.setattr(
@@ -972,13 +1022,26 @@ class TestDataHealth:
         assert rsi["TCS"] == 60.67
         assert rsi["BSE"] is None
 
-    def test_trigger_is_rejected_for_maintenance(self):
-        import inspect
+    async def test_trigger_is_rejected_for_maintenance(self, memory_db):
+        from fastapi import HTTPException
+        import pytest
         from app.routers.jobs import trigger_job_endpoint
 
-        source = inspect.getsource(trigger_job_endpoint)
-        assert 'job_key == "job.data_maintenance"' in source
-        assert "status_code=409" in source
+        class _Result:
+            def scalar_one_or_none(self):
+                return object()
+
+        class _DB:
+            async def execute(self, stmt):
+                return _Result()
+
+        with pytest.raises(HTTPException) as excinfo:
+            await trigger_job_endpoint(
+                "job.data_maintenance", force=False, db=_DB()
+            )
+
+        assert excinfo.value.status_code == 409
+        assert "automatically" in excinfo.value.detail
 
     def test_health_route_is_registered(self):
         from app.routers.jobs import router
@@ -1072,3 +1135,135 @@ class TestBackfillPlan:
         assert plan["BBB"] is False
         assert "CCC" not in plan
         assert tw.get_symbols_needing_backfill() == [s for s, _ in tw.get_backfill_plan()]
+
+
+# ---------------------------------------------------------------------------
+# PR review follow-ups
+# ---------------------------------------------------------------------------
+
+
+class TestReviewFollowups:
+    def test_revised_candle_rewrites_later_indicators(self, memory_db):
+        from app.services import indicators as svc
+
+        sessions = _sessions(70)
+        stamp = datetime(2026, 6, 1, 12, 0)
+        with memory_db.Session() as db:
+            for i, day in enumerate(sessions):
+                db.add(
+                    _daily("AAA", day, 100.0 + i, indicators_updated_at=stamp)
+                )
+            # A prepended candle shifts every later indicator value. The
+            # upsert clears the stamp on the affected row.
+            db.add(_daily("AAA", sessions[0] - timedelta(days=1), 90.0))
+            db.commit()
+
+        updates = svc.prepare_pending_daily_indicator_updates("AAA")
+
+        assert len(updates) == 71
+
+    def test_indicator_only_bump_triggers_run(self, memory_db, monkeypatch):
+        from app.services.indicators import INDICATOR_VERSION
+
+        calls, maintenance = _stub_stages(monkeypatch)
+        maintenance.set_maintenance_value("version", "1")
+        maintenance.set_maintenance_value("state", "done")
+        maintenance.set_maintenance_value("indicator_version", "1")
+
+        assert maintenance.get_maintenance_status()["required"] is True
+
+        maintenance._ticker_maintenance_sync()
+
+        assert any(name == "rebuild" for name, _ in calls)
+
+    def test_rebuild_failure_does_not_advance_checkpoint(self, memory_db, monkeypatch):
+        from app.services import indicators as svc
+        from app.services.data_sync import maintenance
+
+        for symbol in ("AAA", "BBB", "CCC"):
+            for day in _sessions(3):
+                with memory_db.Session() as db:
+                    db.add(_daily(symbol, day))
+                    db.commit()
+
+        def prepare(symbol):
+            if symbol == "AAA":
+                raise RuntimeError("boom")
+            return []
+
+        monkeypatch.setattr(svc, "prepare_daily_indicator_updates", prepare)
+        monkeypatch.setattr(svc, "flush_daily_indicator_updates", lambda updates: 0)
+        monkeypatch.setattr("app.jobs.runner.update_job_status_sync", lambda *a, **k: None)
+
+        maintenance._full_indicator_rebuild(4)
+
+        # The failed symbol is the first one, so no later symbol may become
+        # the resume checkpoint.
+        assert maintenance.get_maintenance_value("item") in (None, "")
+
+    def test_shutdown_leaves_state_pending(self, memory_db, monkeypatch):
+        calls, maintenance = _stub_stages(monkeypatch)
+        maintenance.set_maintenance_value("indicator_version", "2")
+        monkeypatch.setattr(maintenance, "_shutdown_requested", lambda: True)
+
+        maintenance._ticker_maintenance_sync()
+
+        assert maintenance.get_maintenance_value("state") == "pending"
+
+    def test_filings_resume_checkpoint_is_used(self, memory_db, monkeypatch):
+        calls, maintenance = _stub_stages(monkeypatch)
+        # Resume in the middle of stage 8: the checkpoint must survive
+        # _enter_stage(8) and be passed to the first fetch.
+        maintenance.set_maintenance_value("state", "pending")
+        maintenance.set_maintenance_value("stage", "8")
+        maintenance.set_maintenance_value("item", "AAA")
+        resumes: list = []
+        responses = [(3, "BBB"), (0, None)]
+
+        def filings(resume_after=None):
+            resumes.append(resume_after)
+            return responses.pop(0)
+
+        monkeypatch.setattr(maintenance, "sync_watchlist_filings", filings)
+
+        maintenance._ticker_maintenance_sync()
+
+        assert resumes == ["AAA", "BBB"]
+
+    def test_migration_downgrade_is_idempotent(self, tmp_path, monkeypatch):
+        import importlib.util
+        from pathlib import Path as _Path
+
+        import sqlalchemy as sa
+        from alembic.migration import MigrationContext
+        from alembic.operations import Operations
+
+        path = (
+            _Path(__file__).resolve().parents[1]
+            / "alembic"
+            / "versions"
+            / "a22222222222a_add_score_price_anchor.py"
+        )
+        spec = importlib.util.spec_from_file_location("mig_a22222222222a", path)
+        mod = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(mod)
+
+        engine = sa.create_engine(f"sqlite:///{tmp_path / 'mig.db'}")
+        with engine.begin() as conn:
+            conn.execute(
+                sa.text(
+                    "CREATE TABLE ticker_scores "
+                    "(id INTEGER PRIMARY KEY, price_asof DATE, frame_rows INTEGER)"
+                )
+            )
+        with engine.connect() as conn:
+            monkeypatch.setattr(
+                mod, "op", Operations(MigrationContext.configure(conn))
+            )
+            mod.downgrade()
+            mod.downgrade()  # a second downgrade must not fail
+            mod.upgrade()  # and the columns are restored
+            conn.commit()
+
+        columns = {c["name"] for c in sa.inspect(engine).get_columns("ticker_scores")}
+        assert {"price_asof", "frame_rows"} <= columns
