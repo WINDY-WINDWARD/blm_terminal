@@ -42,26 +42,17 @@ _SHARPE_PERIOD_L   = 126
 # Minimum rows we must have to compute ANY indicator
 MIN_ROWS_REQUIRED  = 60
 
+# Bump this when a stored indicator formula changes. The maintenance
+# pipeline recomputes every daily row when the stored value is lower.
+INDICATOR_VERSION  = 2
+
 
 # ---------------------------------------------------------------------------
 # Pure calculation helpers (stateless, work on plain Python lists)
 # ---------------------------------------------------------------------------
 
-def _wilder_smoothing(values: list[float], period: int) -> list[float]:
-    if not values or len(values) < period:
-        return []
-    alpha = 1.0 / period
-    smoothed = [values[0]]
-    for v in values[1:]:
-        smoothed.append(alpha * v + (1 - alpha) * smoothed[-1])
-    return smoothed
-
-
-# Alias for clarity at call sites.
-_wilder_smooth = _wilder_smoothing
-
-
 def _calculate_rsi(closes: list[float], period: int = _RSI_PERIOD) -> Optional[float]:
+    """Standard Wilder RSI: one smoothing pass over the raw gains and losses."""
     if len(closes) < period + 28:
         return None
     gains, losses = [], []
@@ -73,10 +64,7 @@ def _calculate_rsi(closes: list[float], period: int = _RSI_PERIOD) -> Optional[f
         return None
     avg_gain = sum(gains[:period]) / period
     avg_loss = sum(losses[:period]) / period
-    for g, l in zip(
-        _wilder_smoothing(gains[period:], period),
-        _wilder_smoothing(losses[period:], period),
-    ):
+    for g, l in zip(gains[period:], losses[period:]):
         avg_gain = (avg_gain * (period - 1) + g) / period
         avg_loss = (avg_loss * (period - 1) + l) / period
     if avg_loss == 0:
@@ -247,14 +235,13 @@ def _empty_indicator_row() -> dict:
 # ---------------------------------------------------------------------------
 
 def _series_rsi(closes: list[float], period: int = _RSI_PERIOD) -> list[Optional[float]]:
+    """Standard Wilder RSI series: one smoothing pass over raw gains and losses."""
     n = len(closes)
     out: list[Optional[float]] = [None] * n
     if n < period + 28:
         return out
 
-    # Build gains/losses with the same indexing as the legacy
-    # `_calculate_rsi`: gains[k] = delta at index k = closes[k+1] - closes[k].
-    # Length n-1, so we resize to keep bounds-checks simple.
+    # gains[k] = delta at index k = closes[k+1] - closes[k]. Length n-1.
     gains = [0.0] * (n - 1)
     losses = [0.0] * (n - 1)
     for k in range(n - 1):
@@ -274,22 +261,12 @@ def _series_rsi(closes: list[float], period: int = _RSI_PERIOD) -> list[Optional
             rs = avg_gain / avg_loss
             out[i] = round(100 - 100 / (1 + rs), 2)
 
-    # The legacy `_calculate_rsi` feeds _wilder_smooth(gains[period:], period)
-    # into the per-iteration update — i.e., wilder-smoothed gains, not raw
-    # gains. To match bit-for-bit we must compute that smoothed series once
-    # and consume one value per row.
-    sm_gains = _wilder_smooth(gains[period:], period)
-    sm_losses = _wilder_smooth(losses[period:], period)
-
     for i in range(period, n):
-        # Legacy iteration count at row i is (i - period); at i=period the
-        # legacy has done 0 iterations (sm_gains is empty for closes[:period+1]).
+        # At i == period the seed already covers deltas 0..period-1.
         if i > period:
-            sm_idx = i - period - 1
-            if sm_idx < len(sm_gains):
-                avg_gain = (avg_gain * (period - 1) + sm_gains[sm_idx]) / period
-                avg_loss = (avg_loss * (period - 1) + sm_losses[sm_idx]) / period
-        # Legacy check: `if len(closes) < period + 28: return None`.
+            avg_gain = (avg_gain * (period - 1) + gains[i - 1]) / period
+            avg_loss = (avg_loss * (period - 1) + losses[i - 1]) / period
+        # Keep the legacy warm-up gate: `len(closes) < period + 28` returns None.
         if i >= period + 27:
             _write(i)
     return out
@@ -675,6 +652,30 @@ def prepare_daily_indicator_updates(symbol: str) -> list[dict]:
             ).scalars()
         )
 
+    return _build_indicator_updates(rows, pending_only=False)
+
+
+def prepare_pending_daily_indicator_updates(symbol: str) -> list[dict]:
+    """Return updates only for rows whose indicators were never computed.
+
+    The series is still computed from the full history. Only the write set
+    shrinks. A row with a NULL ``indicators_updated_at`` is new or was never
+    processed, so it is the only row that needs a write.
+    """
+    symbol = symbol.upper()
+    with _SyncSessionLocal() as db:
+        rows = list(
+            db.execute(
+                select(TickerDaily)
+                .where(TickerDaily.symbol == symbol)
+                .order_by(TickerDaily.date.asc())
+            ).scalars()
+        )
+
+    return _build_indicator_updates(rows, pending_only=True)
+
+
+def _build_indicator_updates(rows, pending_only: bool) -> list[dict]:
     if not rows:
         return []
 
@@ -691,6 +692,9 @@ def prepare_daily_indicator_updates(symbol: str) -> list[dict]:
 
     updates: list[dict] = []
     for row, ind in zip(rows, indicator_rows):
+        if pending_only and row.indicators_updated_at is not None:
+            if row.indicators_updated_at.date() >= row.date:
+                continue
         updates.append({
             "id":                   row.id,
             "indicators_updated_at": now_str,

@@ -38,7 +38,7 @@ top-level import surface.
 import logging
 from datetime import datetime
 
-from sqlalchemy import select
+from sqlalchemy import func, select
 
 from app.services.data_sync import (
     cleanup as _cleanup_mod,
@@ -95,10 +95,15 @@ def _ticker_indicator_notification_cycle() -> None:
         scores_cache: dict[str, TickerScore] = {}
         try:
             with _SyncSessionLocal() as db:
-                rows = db.execute(
-                    select(TickerScore).where(TickerScore.compute_date == today_date)
+                latest = db.execute(select(func.max(TickerScore.compute_date))).scalar()
+                rows = (
+                    db.execute(
+                        select(TickerScore).where(TickerScore.compute_date == latest)
+                    ).scalars()
+                    if latest is not None
+                    else []
                 )
-                for row in rows.scalars():
+                for row in rows:
                     scores_cache[row.symbol] = row
             logger.info("ticker_indicator_notification_cycle: loaded %d ticker_scores from cache",
                         len(scores_cache))

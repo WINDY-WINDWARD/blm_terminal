@@ -105,7 +105,7 @@ def _ticker_indicators_sync() -> None:
     items = [(s,) for s in symbols]
     summary = _parallel_indicator_sync(
         items,
-        svc_indicators.prepare_daily_indicator_updates,
+        svc_indicators.prepare_pending_daily_indicator_updates,
         svc_indicators.flush_daily_indicator_updates,
         job_key="job.ticker_indicators",
         pipeline_job_key="job.pipeline.startup",

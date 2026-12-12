@@ -515,7 +515,7 @@ export default function JobsPage() {
       const res = await fetch(`/api/jobs/${jobKey}/trigger`, { method: 'POST' });
       if (!res.ok) {
         const data = await res.json();
-        alert(data.error || 'Failed to trigger job');
+        alert(data.detail || data.error || 'Failed to trigger job');
       } else {
         await fetchJobs();
       }
@@ -904,13 +904,22 @@ export default function JobsPage() {
                       </td>
                       <td className="py-2 px-2">
                         <div className="flex gap-1 justify-center">
-                          <button
-                            onClick={() => handleTrigger(job.job_key)}
-                            disabled={triggering === job.job_key || job.status === 'running'}
-                            className="px-2 py-1 text-[10px] bg-terminal-amber/10 text-terminal-amber hover:bg-terminal-amber hover:text-terminal-bg active:scale-[0.96] disabled:opacity-30 disabled:cursor-not-allowed transition-[width,background-color,color,transform]"
-                          >
-                            {triggering === job.job_key ? 'STARTING...' : 'RUN'}
-                          </button>
+                          {job.job_key === 'job.data_maintenance' ? (
+                            <span
+                              title="Runs automatically at startup"
+                              className="px-2 py-1 text-[10px] bg-terminal-gray/10 text-white/40"
+                            >
+                              AUTO
+                            </span>
+                          ) : (
+                            <button
+                              onClick={() => handleTrigger(job.job_key)}
+                              disabled={triggering === job.job_key || job.status === 'running'}
+                              className="px-2 py-1 text-[10px] bg-terminal-amber/10 text-terminal-amber hover:bg-terminal-amber hover:text-terminal-bg active:scale-[0.96] disabled:opacity-30 disabled:cursor-not-allowed transition-[width,background-color,color,transform]"
+                            >
+                              {triggering === job.job_key ? 'STARTING...' : 'RUN'}
+                            </button>
+                          )}
                           <button
                             onClick={() => handleToggle(job.job_key, !job.is_enabled)}
                             disabled={toggling === job.job_key}

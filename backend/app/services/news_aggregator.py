@@ -7,7 +7,7 @@ import asyncio
 import json
 import logging
 from dataclasses import asdict
-from datetime import datetime, timezone
+from datetime import datetime, timedelta, timezone
 from typing import Any
 
 from sqlalchemy import select
@@ -149,6 +149,7 @@ async def store_articles(
 
     def _do_store_sync(items: list[dict[str, Any]]) -> int:
         stored = 0
+        future_cutoff = datetime.now() + timedelta(days=1)
         with _SyncSessionLocal() as session:
             for i in range(0, len(items), batch_size):
                 batch = items[i:i + batch_size]
@@ -158,6 +159,17 @@ async def store_articles(
                             article["publish_date"] = _naive_datetime(article["publish_date"])
                         if article.get("fetched_at"):
                             article["fetched_at"] = _naive_datetime(article["fetched_at"])
+
+                        publish_date = article.get("publish_date")
+                        if publish_date is not None and publish_date > future_cutoff:
+                            # A feed can carry a future date.  Store nothing
+                            # that would sort above today's news.
+                            logger.debug(
+                                "Dropping future-dated article %s (%s)",
+                                article.get("url"),
+                                publish_date,
+                            )
+                            continue
 
                         stmt = sqlite_insert(NewsArticle).values(article)
                         stmt = stmt.on_conflict_do_nothing(index_elements=["url"])

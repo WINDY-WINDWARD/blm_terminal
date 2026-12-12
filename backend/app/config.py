@@ -14,6 +14,11 @@ class Settings(BaseSettings):
     log_dir: str = ""
     port: int = 4455
 
+    # Desktop app version, injected by Electron (BLM_APP_VERSION).  The
+    # automatic data maintenance keeps three attempts per app version, so a
+    # new release resets a failed state.  "dev" for local runs.
+    blm_app_version: str = "dev"
+
     log_level: str = "INFO"
 
     # Environment mode: development | staging | production

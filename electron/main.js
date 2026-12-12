@@ -553,6 +553,7 @@ async function startApp() {
         DB_PATH: dbPath,
         LOG_DIR: backendLogDir,
         ENV: isDev ? 'development' : 'production',
+        BLM_APP_VERSION: app.getVersion(),
         ADMIN_PASSWORD: process.env.ADMIN_PASSWORD || 'admin',
         SECRET_KEY: 'desktop_terminal_local_secret_key_123456789',
         CLIPROXY_CORE_ROOT: cliproxyCoreRoot,

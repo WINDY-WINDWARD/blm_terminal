@@ -6,6 +6,7 @@ import "@/components/tutorial/tutorial.css";
 import { Providers } from "@/components/Providers";
 import { NotifAlertModal } from "@/components/NotifAlertModal";
 import { LayoutToast } from "@/components/LayoutToast";
+import { DataMaintenanceBanner } from "@/components/DataMaintenanceBanner";
 import { UpdateModal } from "@/components/UpdateModal";
 import { AdvancedScrapingModal } from "@/components/modals/AdvancedScrapingModal";
 import { FirstLaunchModal } from "@/components/modals/FirstLaunchModal";
@@ -32,6 +33,7 @@ export default function RootLayout({
           {children}
           <NotifAlertModal />
           <LayoutToast />
+          <DataMaintenanceBanner />
           <UpdateModal />
           <AdvancedScrapingModal />
           <FirstLaunchModal />

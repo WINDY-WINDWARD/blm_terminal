@@ -21,7 +21,6 @@ import logging
 from datetime import datetime
 from typing import Optional
 
-import pandas as pd
 from sqlalchemy import func, select
 from sqlalchemy.dialects.sqlite import insert as sqlite_insert
 
@@ -40,17 +39,40 @@ def _ticker_scores_sync() -> None:
     from app.database import _SyncSessionLocal
     from app.jobs.runner import update_job_status_sync
     from app.models.ticker import TickerDaily, TickerScore
-    from app.services.data_sync.snapshot import _screener_snapshot_sync
+    from app.services.data_sync.score_integrity import (
+        ScoreReconciliationError,
+        calendar_index,
+        load_trading_calendar,
+        reconcile_scores,
+    )
 
     try:
         logger.info("ticker_scores_sync: starting")
         now = datetime.now()
-        today_date = now.date()
 
-        update_job_status_sync("job.ticker_scores", "running", progress=5, message="Querying symbols with 60+ days of data...")
+        update_job_status_sync("job.ticker_scores", "running", progress=5, message="Building trading calendar...")
+        calendar = load_trading_calendar()
+        if not calendar:
+            logger.warning("ticker_scores_sync: empty trading calendar, skipping")
+            update_job_status_sync("job.ticker_scores", "waiting", progress=100, message="No daily data")
+            return
+        calendar_pos = calendar_index(calendar)
+        compute_date = calendar[-1]
+
+        from app.services.data_sync._scores_batch import (
+            TICKER_SERIES,
+            _process_symbol_batch,
+        )
+
+        update_job_status_sync("job.ticker_scores", "running", progress=8, message="Querying symbols with 60+ days of data...")
         with _SyncSessionLocal() as db:
             stmt = db.execute(
                 select(TickerDaily.symbol, func.count(TickerDaily.id).label("cnt"))
+                .where(
+                    TickerDaily.close.isnot(None),
+                    TickerDaily.close > 0,
+                    TickerDaily.series == TICKER_SERIES,
+                )
                 .group_by(TickerDaily.symbol)
                 .having(func.count(TickerDaily.id) >= 60)
             )
@@ -68,6 +90,7 @@ def _ticker_scores_sync() -> None:
 
         BATCH = 500
         per_symbol: dict[str, dict] = {}
+        anchor_misses = 0
         for batch_start in range(0, universe_size, BATCH):
             if _shutdown_event.is_set():
                 logger.info("ticker_scores_sync: shutdown requested, stopping at batch %d", batch_start)
@@ -80,12 +103,18 @@ def _ticker_scores_sync() -> None:
             )
             
             batch_symbols = symbols_with_data[batch_start:batch_start + BATCH]
-            batch_results = _process_symbol_batch(batch_symbols, today_date, now)
+            batch_results, batch_misses = _process_symbol_batch(
+                batch_symbols, compute_date, now, calendar, calendar_pos
+            )
             per_symbol.update(batch_results)
+            anchor_misses += batch_misses
 
         results = list(per_symbol.values())
-
-        logger.info("ticker_scores_sync: computed returns for %d symbols, computing momentum", len(results))
+        logger.info(
+            "ticker_scores_sync: computed returns for %d symbols (%d anchor misses)",
+            len(results),
+            anchor_misses,
+        )
         update_job_status_sync("job.ticker_scores", "running", progress=75, message=f"Computing momentum scores for {len(results)} symbols...")
 
         valid_3m = {r["symbol"]: r["return_3m"] for r in results if r["return_3m"] is not None}
@@ -138,6 +167,8 @@ def _ticker_scores_sync() -> None:
                     set_={
                         "compute_date": insert_stmt.excluded.compute_date,
                         "computed_at": insert_stmt.excluded.computed_at,
+                        "price_asof": insert_stmt.excluded.price_asof,
+                        "frame_rows": insert_stmt.excluded.frame_rows,
                         "return_1d": insert_stmt.excluded.return_1d,
                         "return_1w": insert_stmt.excluded.return_1w,
                         "return_1m": insert_stmt.excluded.return_1m,
@@ -154,10 +185,33 @@ def _ticker_scores_sync() -> None:
             db.commit()
             gc.collect()
 
-        update_job_status_sync("job.ticker_scores", "running", progress=95, message="Building screener snapshot (completed via batching)...")
+        update_job_status_sync("job.ticker_scores", "running", progress=95, message="Reconciling scores against stored prices...")
+        # Grade only the rows written in this run. Stale rows for symbols
+        # the writer no longer covers must not pin the gate forever.
+        reconciliation = reconcile_scores(
+            calendar=calendar, symbols=[r["symbol"] for r in results]
+        )
+        if not reconciliation["ok"]:
+            message = (
+                f"Score reconciliation failed: {reconciliation['mismatch_count']} "
+                f"mismatches, max delta {reconciliation['max_delta']}"
+            )
+            logger.error("ticker_scores_sync: %s", message)
+            update_job_status_sync(
+                "job.ticker_scores", "failed", progress=95,
+                message=message, error=message,
+            )
+            raise ScoreReconciliationError(message)
 
         logger.info("ticker_scores_sync: complete, cached %d symbols", len(results))
         update_job_status_sync("job.ticker_scores", "waiting", progress=100, message=f"Cached {len(results)} symbols")
 
-    except Exception:
+    except ScoreReconciliationError:
+        raise
+    except Exception as exc:
         logger.exception("ticker_scores_sync: unhandled exception")
+        update_job_status_sync(
+            "job.ticker_scores", "failed", progress=0,
+            message="Score computation failed", error=str(exc)[:400],
+        )
+        raise

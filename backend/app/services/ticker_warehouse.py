@@ -27,7 +27,6 @@ from app.models.stockuniverse import StockUniverse
 from app.models.watchlist import WatchlistItem
 from app.models.marketcategory import MarketCategoryStock
 from app.database import _SyncSessionLocal
-from app.services.indicators import compute_indicators_for_latest_candle
 
 logger = logging.getLogger(__name__)
 
@@ -170,7 +169,9 @@ def _nse_equity_history_sync(symbol: str, start_date: str, end_date: str, _attem
     return pd.DataFrame()
 
 
-def _backfill_symbol_charting(symbol: str, days: int) -> int:
+def _backfill_symbol_charting(
+    symbol: str, days: int, from_date: Optional[date] = None
+) -> int:
     """Backfill using NSE charting API (deep history in one request).
 
     Looks up the symbol's NSE series from stock_universe DB first so the
@@ -181,6 +182,7 @@ def _backfill_symbol_charting(symbol: str, days: int) -> int:
     Args:
         symbol: NSE ticker.
         days:  How many calendar days of history to request.
+        from_date: Explicit start date. When set, it overrides ``days``.
 
     Returns:
         Number of rows inserted/updated (0 on failure).
@@ -197,7 +199,10 @@ def _backfill_symbol_charting(symbol: str, days: int) -> int:
             discovered_series = row
 
     today = date.today()
-    start_dt = today - timedelta(days=days + 30)
+    if from_date is not None:
+        start_dt = from_date
+    else:
+        start_dt = today - timedelta(days=days + 30)
     from_ts = int(datetime.combine(start_dt, datetime.min.time(), tzinfo=timezone.utc).timestamp())
     to_ts = int(datetime.combine(today, datetime.max.time(), tzinfo=timezone.utc).timestamp())
 
@@ -370,42 +375,59 @@ def _backfill_symbol_equity_history(symbol: str, days: int) -> int:
     return len(rows)
 
 
-def backfill_symbol(symbol: str, days: int = DEFAULT_BACKFILL_DAYS) -> int:
+def _symbol_last_date(symbol: str) -> Optional[date]:
+    """Return the newest stored daily date for a symbol."""
+    with _get_session() as db:
+        return db.execute(
+            select(func.max(TickerDaily.date)).where(TickerDaily.symbol == symbol)
+        ).scalar_one_or_none()
+
+
+def backfill_symbol(
+    symbol: str,
+    days: int = DEFAULT_BACKFILL_DAYS,
+    deep_repair: bool = False,
+) -> int:
     """
     Backfill OHLCV data for a single symbol.
 
     Primary: NSE charting API (deep history, single request).
     Fallback: nsepython.equity_history (legacy, chunked, ~11 month limit).
 
+    By default the request starts two days before the symbol's newest
+    stored date. This catches late revisions without re-downloading a
+    full year. Set ``deep_repair=True`` for a full history rebuild.
+
+    Indicator writes are owned by the indicator stage. This function
+    does not compute indicators.
+
     Returns:
         Number of rows inserted/updated.
     """
+    from_date = None
+    if not deep_repair:
+        last = _symbol_last_date(symbol)
+        if last is not None:
+            from_date = last - timedelta(days=2)
+
     # Try charting API first — deep history in one shot
-    rows = _backfill_symbol_charting(symbol, days)
+    rows = _backfill_symbol_charting(symbol, days, from_date=from_date)
     if rows > 0:
-        # Compute indicators for the latest candle
-        try:
-            compute_indicators_for_latest_candle(symbol)
-        except Exception as e:
-            logger.warning(f"backfill_symbol: indicator computation failed for {symbol}: {e}")
         return rows
 
     # Fallback to legacy equity_history
-    rows = _backfill_symbol_equity_history(symbol, days)
-    if rows > 0:
-        try:
-            compute_indicators_for_latest_candle(symbol)
-        except Exception as e:
-            logger.warning(f"backfill_symbol: indicator computation failed for {symbol}: {e}")
-    return rows
+    return _backfill_symbol_equity_history(symbol, days if from_date is None else 30)
 
 
-def bulk_update_via_bhavcopy(date_str: str) -> int:
+def bulk_update_via_bhavcopy(date_str: str, strict: bool = False) -> int:
     """
     Bulk update via bhavcopy CSV.
 
     Downloads the bhavcopy for `date_str` (DD-MM-YYYY format),
     filters to EQ series, and upserts all matching symbols.
+
+    With ``strict``, a failed fetch raises. The gap fill uses this to tell
+    a network failure apart from a holiday, where the file really is empty.
 
     Returns:
         Number of rows inserted/updated.
@@ -416,6 +438,8 @@ def bulk_update_via_bhavcopy(date_str: str) -> int:
         df = nsepython.get_bhavcopy(date_str)
     except Exception as e:
         logger.warning(f"bulk_update_via_bhavcopy: bhavcopy fetch failed for {date_str}: {e}")
+        if strict:
+            raise
         return 0
 
     if df.empty:
@@ -475,14 +499,9 @@ def bulk_update_via_bhavcopy(date_str: str) -> int:
 
     logger.info(f"bulk_update_via_bhavcopy: upserted {len(rows)} rows for {date_str}")
 
-    # Update indicators for each symbol that received a fresh candle.
-    inserted_symbols = df["symbol"].unique().tolist()
-    for sym in inserted_symbols:
-        try:
-            compute_indicators_for_latest_candle(sym)
-        except Exception as e:
-            logger.warning(f"bulk_update_via_bhavcopy: indicator update failed for {sym}: {e}")
-
+    # Indicator writes are owned by the indicator stage of the pipeline.
+    # Computing them here would run a full symbol read for every inserted
+    # symbol while the pipeline waits on this stage.
     return len(rows)
 
 
@@ -564,12 +583,6 @@ def update_symbol_today(symbol: str, target_date: Optional[date] = None) -> int:
         db.commit()
 
     logger.info(f"update_symbol_today: upserted 1 row for {symbol}")
-
-    try:
-        compute_indicators_for_latest_candle(symbol)
-    except Exception as e:
-        logger.warning(f"update_symbol_today: indicator computation failed for {symbol}: {e}")
-
     return 1
 
 
@@ -1041,9 +1054,9 @@ def get_warehouse_status() -> dict:
         }
 
 
-def get_symbols_needing_backfill() -> list[str]:
+def get_backfill_plan() -> list[tuple[str, bool]]:
     """
-    Get symbols that need backfilling, prioritized by watchlist.
+    Get the backfill plan, prioritized by watchlist.
 
     A symbol needs backfill if:
       - It has fewer than MIN_EXPECTED_ROWS rows (historical data missing), OR
@@ -1058,8 +1071,14 @@ def get_symbols_needing_backfill() -> list[str]:
 
     Watchlist symbols are returned first, then the rest of universe.
 
+    The second element of each tuple is ``deep``. It is True only for a thin
+    symbol whose stored history starts inside the recent window. Such a symbol
+    was never fetched in full, so one deep fetch converges it. A thin symbol
+    with older history was fetched before and takes the incremental path.
+    Internal gaps in it are repaired by the gap detector.
+
     Returns:
-        List of symbols needing backfill.
+        List of ``(symbol, deep)`` tuples.
     """
     from collections import Counter
     from datetime import timedelta
@@ -1085,6 +1104,7 @@ def get_symbols_needing_backfill() -> list[str]:
                     TickerDaily.symbol,
                     func.count(TickerDaily.id).label("cnt"),
                     func.max(TickerDaily.date).label("max_date"),
+                    func.min(TickerDaily.date).label("min_date"),
                 )
                 .where(TickerDaily.symbol.in_(universe_symbols))
                 .group_by(TickerDaily.symbol)
@@ -1092,7 +1112,7 @@ def get_symbols_needing_backfill() -> list[str]:
             .fetchall()
         )
 
-    stats_by_symbol = {row[0]: (row[1], row[2]) for row in rows}
+    stats_by_symbol = {row[0]: (row[1], row[2], row[3]) for row in rows}
 
     # Compute DB consensus: most common max_date across stored symbols
     max_dates = [row[2] for row in rows if row[2] is not None]
@@ -1119,9 +1139,10 @@ def get_symbols_needing_backfill() -> list[str]:
 
     priority_symbols = []
     other_symbols = []
+    deep_cutoff = date.today() - timedelta(days=DEFAULT_BACKFILL_DAYS - 25)
 
     for sym in universe_symbols:
-        row_count, max_date = stats_by_symbol.get(sym, (0, None))
+        row_count, max_date, min_date = stats_by_symbol.get(sym, (0, None, None))
         needs_backfill = (
             row_count < MIN_EXPECTED_ROWS
             or max_date is None
@@ -1131,10 +1152,14 @@ def get_symbols_needing_backfill() -> list[str]:
         if not needs_backfill:
             continue
 
+        deep = row_count < MIN_EXPECTED_ROWS and (
+            min_date is None or min_date > deep_cutoff
+        )
+
         if sym in watchlist_symbols:
-            priority_symbols.append(sym)
+            priority_symbols.append((sym, deep))
         else:
-            other_symbols.append(sym)
+            other_symbols.append((sym, deep))
 
     total = len(priority_symbols) + len(other_symbols)
     if total == 0:
@@ -1146,6 +1171,11 @@ def get_symbols_needing_backfill() -> list[str]:
         )
 
     return priority_symbols + other_symbols
+
+
+def get_symbols_needing_backfill() -> list[str]:
+    """Get symbols that need backfilling, in ``get_backfill_plan()`` order."""
+    return [symbol for symbol, _deep in get_backfill_plan()]
 
 
 def get_priority_or_nifty500_symbols() -> list[str]:
