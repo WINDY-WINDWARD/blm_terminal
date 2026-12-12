@@ -108,6 +108,40 @@ async def get_job_execution(
     return _format_execution(exc)
 
 
+@router.get("/jobs/data-health", tags=["jobs"])
+async def get_data_health_endpoint() -> dict:
+    """Read-only data health: freshness, anchors, indicators, maintenance."""
+    from app.services.data_sync.health import get_data_health
+
+    return await asyncio.to_thread(get_data_health)
+
+
+@router.get("/jobs/data-maintenance", tags=["jobs"])
+async def get_data_maintenance_endpoint(
+    db: AsyncSession = Depends(get_db),
+) -> dict:
+    """Cheap read-only maintenance status for the notice strip.
+
+    One job row plus the ``system_config`` state.  The full data-health
+    payload scans big tables, so the UI polls this endpoint instead.
+    """
+    from app.services.data_sync.maintenance import get_maintenance_status
+
+    status = await asyncio.to_thread(get_maintenance_status)
+    job = (
+        await db.execute(select(Job).where(Job.job_key == "job.data_maintenance"))
+    ).scalar_one_or_none()
+    return {
+        "state": status["state"],
+        "stage": status["stage"],
+        "attempts": status["attempts"],
+        "notice": status["notice"],
+        "message": status["message"],
+        "progress_percent": job.progress_percent if job else 0,
+        "status": job.status if job else "idle",
+    }
+
+
 @router.get("/jobs/{job_key}", response_model=JobStatus, tags=["jobs"])
 async def get_job(job_key: str, db: AsyncSession = Depends(get_db)) -> JobStatus:
     """Get a specific job by job_key."""
@@ -132,6 +166,14 @@ async def trigger_job_endpoint(
 
     if not job:
         raise HTTPException(status_code=404, detail=f"Job not found: {job_key}")
+
+    if job_key == "job.data_maintenance":
+        # Automatic post-update repair.  It starts with the app and resumes
+        # on the next start.  Keep the Jobs UI read-only for this job.
+        raise HTTPException(
+            status_code=409,
+            detail="Data maintenance runs automatically on startup.",
+        )
 
     result = await trigger_job(job_key, force=force)
 

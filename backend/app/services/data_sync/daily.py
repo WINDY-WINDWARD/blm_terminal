@@ -191,4 +191,15 @@ def _ticker_daily_update_sync() -> None:
 
     if inserted_any:
         _ticker_indicator_notification_cycle()
-        _ticker_scores_sync()
+        try:
+            _ticker_scores_sync()
+        except Exception as exc:
+            # Keep the daemon alive and leave an honest failed status.
+            logger.exception("ticker_daily_update_sync: scores failed")
+            update_job_status_sync(
+                "job.ticker_scores",
+                "failed",
+                progress=0,
+                message=f"Scores failed: {exc}"[:128],
+                error=str(exc)[:400],
+            )

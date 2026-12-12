@@ -218,6 +218,8 @@ class Orchestrator:
         stage_label: str,
         requires_mode=None,
         on_complete=None,
+        preserve_status: bool = False,
+        skip_reason: str | None = None,
     ) -> bool:
         """Run one pipeline stage (audit B.11).
 
@@ -234,6 +236,11 @@ class Orchestrator:
         4. Call ``on_complete`` (used to set the startup gate events).
         5. Log 'complete'.
         6. Update the pipeline job status to ``progress_end``.
+
+        ``skip_reason`` marks the whole stage as skipped by the orchestrator,
+        for example when data maintenance already rebuilt the same tables.
+        ``preserve_status`` keeps the status the sync function wrote.  The
+        maintenance sync uses it so a paused or failed state stays visible.
 
         Returns ``True`` if the stage ran (or was mode-skipped), ``False``
         if shutdown was requested during this stage (caller should bail
@@ -253,6 +260,20 @@ class Orchestrator:
             "job.pipeline.startup" if mode == PipelineMode.STARTUP else "job.pipeline.nightly"
         )
 
+        if skip_reason:
+            await update_job_status(pipeline_job_key, "running", progress=progress_end,
+                                    message=f"Stage {stage_label} skipped — {skip_reason}")
+            for job_key, _sync_fn, _lock in sub_jobs:
+                await update_job_status(job_key, "idle", progress=100,
+                                        message=f"Skipped ({skip_reason})")
+            logger.info(
+                "Orchestrator [%s] Stage %s skipped: %s",
+                mode.value, stage_label, skip_reason,
+            )
+            if on_complete is not None:
+                on_complete()
+            return True
+
         logger.info("Orchestrator [%s] Stage %s: %s", mode.value, stage_label, stage_name)
 
         any_enabled = False
@@ -271,13 +292,22 @@ class Orchestrator:
                         )
                     else:
                         await loop.run_in_executor(None, sync_fn)
-                    await update_job_status(job_key, "idle", progress=100,
-                                            message=f"{stage_name} complete",
-                                            last_success=datetime.now(timezone.utc))
+                    if not preserve_status:
+                        await update_job_status(job_key, "idle", progress=100,
+                                                message=f"{stage_name} complete",
+                                                last_success=datetime.now(timezone.utc))
                 except Exception as e:
                     logger.warning("Orchestrator [%s] Stage %s error (proceeding with local cached data): %s", mode.value, stage_name, e)
-                    await update_job_status(job_key, "idle", progress=100,
-                                            message=f"{stage_name} skipped due to network/sync error")
+                    if not preserve_status:
+                        if stage_name in ("data_maintenance", "ticker_backfill"):
+                            # Missing history is a real failure, not a cached read.
+                            await update_job_status(job_key, "failed", progress=0,
+                                                    message=f"{stage_name} failed: {e}"[:128],
+                                                    error=str(e)[:400])
+                        else:
+                            # This stage can proceed with local cached data.
+                            await update_job_status(job_key, "idle", progress=100,
+                                                    message=f"{stage_name} skipped due to network/sync error")
             else:
                 await update_job_status(job_key, "idle", progress=100,
                                         message=f"Disabled — skipped by orchestrator")
@@ -432,8 +462,45 @@ class Orchestrator:
             )):
                 return
 
-            # ── Stage 1b & 1c: W/M candle backfill and indicator compute
-            # Pruned from STARTUP pipeline in Desktop Mode (run nightly or on-demand only)
+            # ── Stage 1b: automatic data maintenance (startup only) ──────
+            # Runs after a version upgrade with no user action.  The state
+            # lives in system_config so a crash resumes on the next start.
+            maintenance_skip = None
+            if mode == PipelineMode.STARTUP:
+                from app.services.data_sync.maintenance import (
+                    _ticker_maintenance_sync, get_maintenance_status,
+                    reset_for_new_app_version, reset_overdue_triggers)
+
+                loop = asyncio.get_running_loop()
+                try:
+                    await loop.run_in_executor(None, reset_overdue_triggers)
+                    await loop.run_in_executor(None, reset_for_new_app_version)
+                except Exception as exc:
+                    logger.warning("Orchestrator: startup maintenance reset failed: %s", exc)
+
+                before = await loop.run_in_executor(None, get_maintenance_status)
+                need_maintenance = (
+                    before["required"]
+                    or before["state"] in ("pending", "running", "failed")
+                )
+                if need_maintenance:
+                    if not await _run_or_bail(dict(
+                        stage_name="data_maintenance",
+                        sub_jobs=[("job.data_maintenance", _ticker_maintenance_sync, False)],
+                        progress_start=16, progress_end=29, stage_label="1b/8",
+                        preserve_status=True,
+                    )):
+                        return
+                    after = await loop.run_in_executor(None, get_maintenance_status)
+                    if after["state"] == "done":
+                        maintenance_skip = "rebuilt by automatic data maintenance"
+                        logger.info("Orchestrator: data maintenance complete — duplicate stages skipped")
+                    else:
+                        logger.warning(
+                            "Orchestrator: data maintenance state is %s — normal stages continue",
+                            after["state"],
+                        )
+
             # Stage 2a: daily update / bhavcopy (nightly only) ──────────
             if not await _run_or_bail(dict(
                 stage_name="ticker_daily_update",
@@ -449,6 +516,7 @@ class Orchestrator:
                 sub_jobs=[("job.ticker_backfill", _ticker_backfill_sync, False)],
                 progress_start=30, progress_end=40, stage_label="2b/8",
                 on_complete=_startup_ticker_backfill_done.set,
+                skip_reason=maintenance_skip,
             )):
                 return
 
@@ -470,6 +538,7 @@ class Orchestrator:
                 sub_jobs=[("job.ticker_indicators", _ticker_indicators_sync, True)],
                 progress_start=50, progress_end=62, stage_label="3/8",
                 on_complete=_startup_ticker_indicators_done.set,
+                skip_reason=maintenance_skip,
             )):
                 return
 
@@ -479,6 +548,7 @@ class Orchestrator:
                 sub_jobs=[("job.ticker_scores", _ticker_scores_sync, True)],
                 progress_start=64, progress_end=74, stage_label="4/8",
                 on_complete=_startup_ticker_scores_done.set,
+                skip_reason=maintenance_skip,
             )):
                 return
 
@@ -595,7 +665,7 @@ class Orchestrator:
             JobDefinition(
                 job_key="job.pipeline.startup",
                 name="pipeline_startup",
-                description="Full ordered pipeline: universe → backfill → indicators → scores → scan/notif → market_data",
+                description="Full ordered pipeline: universe → data maintenance → backfill → indicators → scores → scan/notif → market_data",
                 category="pipeline",
                 cron_expression="@startup",
                 callable=_run_startup,
@@ -615,6 +685,24 @@ class Orchestrator:
             JobRegistry.register(job)
             await sync_job_to_db(job.job_key)
             logger.info("Orchestrator: registered pipeline job %s", job.job_key)
+
+        # Read-only maintenance job.  The startup pipeline calls the sync
+        # function directly.  The registry row exists so the Jobs UI can show
+        # progress and the final notice.  Users cannot trigger it.
+        from app.services.data_sync.maintenance import _ticker_maintenance_sync
+
+        maintenance_job = JobDefinition(
+            job_key="job.data_maintenance",
+            name="data_maintenance",
+            description="Automatic post-update data repair: gap fill, indicators, scores, alerts",
+            category="data",
+            cron_expression="@startup",
+            callable=_ticker_maintenance_sync,
+            is_manual_only=True,
+        )
+        JobRegistry.register(maintenance_job)
+        await sync_job_to_db(maintenance_job.job_key)
+        logger.info("Orchestrator: registered maintenance job %s", maintenance_job.job_key)
 
     async def _run_startup_pipeline(self) -> None:
         """Run the startup pipeline once, then exit."""

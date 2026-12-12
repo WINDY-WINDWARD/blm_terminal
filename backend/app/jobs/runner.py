@@ -363,6 +363,17 @@ async def update_job_status(
     await loop.run_in_executor(None, _execute_job_update, job_key, values)
 
 
+def mark_job_failed_sync(job_key: str, message: str, error: object = "") -> None:
+    """Record a failed run without raising. Daemon loops call this."""
+    update_job_status_sync(
+        job_key,
+        "failed",
+        progress=0,
+        message=message[:128],
+        error=str(error)[:400],
+    )
+
+
 def update_job_status_sync(
     job_key: str,
     status: str,

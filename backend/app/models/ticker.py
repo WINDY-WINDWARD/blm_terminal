@@ -81,6 +81,12 @@ class TickerScore(Base):
     compute_date: Mapped[date] = mapped_column(Date, nullable=False, index=True)
     computed_at: Mapped[datetime] = mapped_column(DateTime(timezone=False), nullable=False)
 
+    # Data anchor used for the return windows: the symbol's latest valid close
+    # date, plus the number of valid rows used. Null on rows written before
+    # the anchored-window migration.
+    price_asof: Mapped[Optional[date]] = mapped_column(Date, nullable=True)
+    frame_rows: Mapped[Optional[int]] = mapped_column(Integer, nullable=True)
+
     return_1d: Mapped[Optional[float]] = mapped_column(Float, nullable=True)
     return_1w: Mapped[Optional[float]] = mapped_column(Float, nullable=True)
     return_1m: Mapped[Optional[float]] = mapped_column(Float, nullable=True)

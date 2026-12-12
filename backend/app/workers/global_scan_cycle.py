@@ -22,7 +22,7 @@ modules take effect at call time.
 import logging
 from datetime import datetime
 
-from sqlalchemy import select
+from sqlalchemy import func, select
 
 from app.services.data_sync import (
     breakout_snapshot as _breakout_snapshot_mod,
@@ -85,11 +85,15 @@ def _global_scan_cycle() -> None:
         scores_cache: dict[str, TickerScore] = {}
         try:
             with _SyncSessionLocal() as db:
-                rows = db.execute(
-                    select(TickerScore)
-                    .where(TickerScore.compute_date == today_date)
+                latest = db.execute(select(func.max(TickerScore.compute_date))).scalar()
+                rows = (
+                    db.execute(
+                        select(TickerScore).where(TickerScore.compute_date == latest)
+                    ).scalars()
+                    if latest is not None
+                    else []
                 )
-                for row in rows.scalars():
+                for row in rows:
                     scores_cache[row.symbol] = row
             logger.info("global_scan_cycle: loaded %d ticker_scores from cache", len(scores_cache))
         except Exception as e:

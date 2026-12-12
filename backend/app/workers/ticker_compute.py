@@ -39,7 +39,7 @@ def ticker_scores_worker() -> None:
         _pipeline_idle, _pipeline_lock, _report_job_waiting,
         _shutdown_event, _sleep_interruptible, _startup_pipeline_done,
         _wait_for_startup_event)
-    from app.jobs.runner import update_job_status_sync
+    from app.jobs.runner import mark_job_failed_sync, update_job_status_sync
     from app.services.data_sync.scores import _ticker_scores_sync
 
     logger = logging.getLogger(__name__)
@@ -79,6 +79,9 @@ def ticker_scores_worker() -> None:
                     _ticker_scores_sync()
                     from app.jobs.runner import mark_job_success_sync
                     mark_job_success_sync("job.ticker_scores")
+                except Exception as exc:
+                    logger.exception("ticker_scores_worker: run failed")
+                    mark_job_failed_sync("job.ticker_scores", f"Scores failed: {exc}", exc)
                 finally:
                     _pipeline_idle.set()
 
