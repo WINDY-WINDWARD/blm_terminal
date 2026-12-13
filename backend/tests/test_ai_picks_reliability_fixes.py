@@ -39,6 +39,14 @@ def _patch_worker(monkeypatch, response_text: str):
     monkeypatch.setattr(w, "_run_agent_loop_retry", AsyncMock(return_value=response_text))
 
 
+def _patch_worker_sequence(monkeypatch, responses: list[str]) -> AsyncMock:
+    monkeypatch.setattr(w, "get_dynamic_models", AsyncMock(return_value=("hunter-m", "verifier-m")))
+    monkeypatch.setattr(w, "get_configured_worker_reasoning_level", AsyncMock(return_value=None))
+    retry = AsyncMock(side_effect=responses)
+    monkeypatch.setattr(w, "_run_agent_loop_retry", retry)
+    return retry
+
+
 async def test_hunter_parse_failure_saves_failed_trace(memory_db, monkeypatch):
     _patch_worker(monkeypatch, "I stopped before writing the JSON.")
     async with memory_db() as db:
@@ -146,3 +154,57 @@ async def test_morning_wrapper_accepts_success_outcome(monkeypatch):
         AsyncMock(return_value="ok"),
     )
     await job_defs._run_morning_job()
+
+
+async def test_hunter_reask_recovers_with_one_success_trace(memory_db, monkeypatch):
+    retry = _patch_worker_sequence(
+        monkeypatch,
+        [
+            "I reviewed the market but stopped before writing the JSON.",
+            '<picks>[{"symbol": "INFY"}, {"symbol": "TCS"}]</picks>',
+        ],
+    )
+    async with memory_db() as db:
+        picks, error = await w._call_hunter(db, "market context")
+
+    assert error is None
+    assert picks == [{"symbol": "INFY"}, {"symbol": "TCS"}]
+    assert retry.await_count == 2
+    async with memory_db() as db:
+        traces = (
+            await db.execute(select(AIPickTrace).where(AIPickTrace.agent_role == "HUNTER"))
+        ).scalars().all()
+    assert len(traces) == 1
+    assert traces[0].status == "SUCCESS"
+    assert traces[0].error_message is None
+
+
+async def test_hunter_double_parse_failure_saves_one_failed_trace(memory_db, monkeypatch):
+    _patch_worker_sequence(monkeypatch, ["prose only, no JSON", "still prose, no JSON"])
+    async with memory_db() as db:
+        picks, error = await w._call_hunter(db, "market context")
+
+    assert picks == []
+    assert error is not None and "unparseable" in error
+    assert "attempt 1" in error and "attempt 2" in error
+    async with memory_db() as db:
+        traces = (
+            await db.execute(select(AIPickTrace).where(AIPickTrace.agent_role == "HUNTER"))
+        ).scalars().all()
+    assert len(traces) == 1
+    assert traces[0].status == "FAILED"
+    assert "attempt 1" in traces[0].error_message
+    assert "attempt 2" in traces[0].error_message
+
+
+async def test_reask_message_names_tag_and_forbids_prose(memory_db, monkeypatch):
+    retry = _patch_worker_sequence(monkeypatch, ["no JSON here", '<picks>[]</picks>'])
+    async with memory_db() as db:
+        await w._call_hunter(db, "market context")
+
+    reask_messages = retry.await_args_list[1].kwargs["messages"]
+    assert reask_messages[-2]["role"] == "assistant"
+    user_message = reask_messages[-1]
+    assert user_message["role"] == "user"
+    assert "<picks>" in user_message["content"]
+    assert "no prose" in user_message["content"].lower()

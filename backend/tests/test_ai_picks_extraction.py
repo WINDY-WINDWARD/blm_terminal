@@ -62,3 +62,38 @@ def test_malformed_content_raises():
 
 def test_try_extract_returns_none_for_malformed_content():
     assert w._try_extract_json_block("<picks>not json</picks>", "picks", list) is None
+
+
+def test_stray_tag_in_prose_does_not_swallow_real_block():
+    text = (
+        "I will use the <picks> format for the final answer. "
+        'Here it is: <picks>[{"symbol": "INFY"}, {"symbol": "TCS"}]</picks>'
+    )
+    assert w._extract_json_block(text, "picks", list) == [
+        {"symbol": "INFY"},
+        {"symbol": "TCS"},
+    ]
+
+
+def test_last_valid_block_wins_without_tags():
+    text = 'draft {"symbol": "OLD"} then final [{"symbol": "NEW"}]'
+    assert w._extract_json_block(text, "picks") == [{"symbol": "NEW"}]
+
+
+def test_unbalanced_quotes_fall_back_to_raw_decode():
+    text = 'The dealer said "buy the dip: [{"symbol": "INFY"}, {"symbol": "TCS"}]'
+    assert w._extract_json_block(text, "picks", list) == [
+        {"symbol": "INFY"},
+        {"symbol": "TCS"},
+    ]
+
+
+def test_dict_is_rejected_when_list_is_expected():
+    with pytest.raises(ValueError):
+        w._extract_json_block('Final answer: {"symbol": "INFY"}', "picks", list)
+
+
+def test_json_inside_a_string_is_not_extracted():
+    """A list quoted inside a JSON string is narration, not the payload."""
+    with pytest.raises(ValueError):
+        w._extract_json_block('{"note": "use [1, 2]"}', "picks", list)
