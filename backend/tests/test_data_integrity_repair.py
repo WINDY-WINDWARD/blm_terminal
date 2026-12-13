@@ -1409,3 +1409,44 @@ class TestSecondReviewRound:
         )
         # Missing history is a real failure.
         assert ("job.ticker_backfill", "failed") in statuses
+
+
+# ---------------------------------------------------------------------------
+# 52-week ranges
+# ---------------------------------------------------------------------------
+
+
+class TestRecompute52WeekRanges:
+    def test_writes_dates_from_the_window(self, memory_db):
+        """A text() query returns the DATE as TEXT; the writer must parse it."""
+        from app.models.stockuniverse import StockUniverse
+        from app.services.data_sync.maintenance import recompute_52w_ranges
+
+        days = _sessions(5)
+        with memory_db.Session() as db:
+            db.add(
+                StockUniverse(
+                    symbol="AAA",
+                    company_name="A",
+                    segment="EQ",
+                    industry="X",
+                    ticker_failure_count=0,
+                )
+            )
+            for index, day in enumerate(days):
+                db.add(_daily("AAA", day, 100.0 + index))
+            # A BE row with an extreme range must not enter the window.
+            db.add(_daily("AAA", days[2], 500.0, series="BE"))
+            db.commit()
+
+        assert recompute_52w_ranges() == 1
+
+        with memory_db.Session() as db:
+            row = db.execute(
+                select(StockUniverse).where(StockUniverse.symbol == "AAA")
+            ).scalar_one()
+            assert row.high_52w == pytest.approx(105.0)
+            assert row.low_52w == pytest.approx(99.0)
+            assert row.high_52w_date == datetime.combine(days[4], time.min)
+            assert row.low_52w_date == datetime.combine(days[0], time.min)
+            assert row.high_52w_updated_at is not None
