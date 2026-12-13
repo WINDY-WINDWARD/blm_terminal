@@ -1126,8 +1126,10 @@ app.include_router(tradingview_router.router, prefix="/api")
 app.include_router(system_config_router, prefix="/api")
 # First-boot flag: token-gated only (must work pre-login on fresh machines).
 app.include_router(first_boot_router, prefix="/api")
-app.include_router(stockuniverse_router, prefix="/api")
+# The errors prefix must be registered before the `{symbol}` wildcard,
+# otherwise the wildcard swallows it.
 app.include_router(stockuniverse_errors_router, prefix="/api")
+app.include_router(stockuniverse_router, prefix="/api")
 app.include_router(watchlist_router, prefix="/api")
 app.include_router(layout_router, prefix="/api")
 app.include_router(widget_tours_router, prefix="/api")
