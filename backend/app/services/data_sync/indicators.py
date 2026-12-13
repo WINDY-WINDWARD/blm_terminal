@@ -36,13 +36,45 @@ def _ticker_indicators_sync() -> None:
     """Startup backfill: compute and store per-candle indicators for symbols that
     have uncomputed or stale indicator data.
 
+    Thin wrapper around ``_run_indicator_sweep`` for the cron path.  Triggers
+    ``_ticker_indicator_notification_cycle()`` after completing.
+    """
+    _run_indicator_sweep(
+        job_key="job.ticker_indicators",
+        pipeline_job_key="job.pipeline.startup",
+        pipeline_progress_start=50,
+        pipeline_progress_end=62,
+    )
+
+
+def _run_indicator_sweep(
+    *,
+    job_key: str,
+    pipeline_job_key: str | None = None,
+    pipeline_progress_start: int | None = None,
+    pipeline_progress_end: int | None = None,
+    notify: bool = True,
+) -> dict:
+    """Compute and store per-candle indicators for symbols with pending data.
+
     A symbol is considered stale when its latest ticker_daily row has a date
     strictly newer than its indicators_updated_at timestamp (i.e. a new candle
     arrived but indicators haven't been recomputed for the full history yet).
 
     Processes in batches of 100 with a configurable inter-batch delay (env
-    `INDICATOR_INTER_BATCH_SLEEP_S`, default 0).  Triggers
-    _ticker_indicator_notification_cycle() after completing.
+    `INDICATOR_INTER_BATCH_SLEEP_S`, default 0).
+
+    Args:
+        job_key: Job-status key updated while the sweep runs.
+        pipeline_job_key: Pipeline job key, when the sweep runs inside a
+            pipeline stage.  None outside a pipeline.
+        pipeline_progress_start: Pipeline progress percentage at sweep start.
+        pipeline_progress_end: Pipeline progress percentage at sweep end.
+        notify: Run ``_ticker_indicator_notification_cycle()`` after.
+
+    Returns:
+        The ``_parallel_indicator_sync`` summary dict, or ``{}`` when there is
+        no work.
     """
     from app.database import _SyncSessionLocal
     from app.jobs.runner import update_job_status_sync
@@ -96,9 +128,10 @@ def _ticker_indicators_sync() -> None:
 
     if total == 0:
         logger.info("ticker_indicators_sync: all symbols already have per-candle indicators")
-        update_job_status_sync("job.ticker_indicators", "idle", progress=100, message="All symbols up to date")
-        _ticker_indicator_notification_cycle()
-        return
+        update_job_status_sync(job_key, "idle", progress=100, message="All symbols up to date")
+        if notify:
+            _ticker_indicator_notification_cycle()
+        return {}
 
     logger.info("ticker_indicators_sync: backfilling indicators for %d symbols (3 compute + 1 writer threads)", total)
 
@@ -107,19 +140,22 @@ def _ticker_indicators_sync() -> None:
         items,
         svc_indicators.prepare_pending_daily_indicator_updates,
         svc_indicators.flush_daily_indicator_updates,
-        job_key="job.ticker_indicators",
-        pipeline_job_key="job.pipeline.startup",
-        pipeline_progress_start=50,
-        pipeline_progress_end=62,
+        job_key=job_key,
+        pipeline_job_key=pipeline_job_key,
+        pipeline_progress_start=pipeline_progress_start,
+        pipeline_progress_end=pipeline_progress_end,
     )
 
-    update_job_status_sync("job.ticker_indicators", "idle", progress=100, message="Indicator backfill complete")
+    update_job_status_sync(job_key, "idle", progress=100, message="Indicator backfill complete")
     logger.info(
         "ticker_indicators_sync: complete (%d/%d symbols in %.1fs, %d rows written)",
         summary["success"], total, summary["elapsed_s"], summary["rows_written"],
     )
 
-    _ticker_indicator_notification_cycle()
+    if notify:
+        _ticker_indicator_notification_cycle()
+
+    return summary
 
 
 def _ticker_intraday_indicators_sync(intervals: list[str] = None) -> None:

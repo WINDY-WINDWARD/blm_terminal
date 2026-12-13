@@ -469,7 +469,8 @@ class Orchestrator:
             if mode == PipelineMode.STARTUP:
                 from app.services.data_sync.maintenance import (
                     _ticker_maintenance_sync, get_maintenance_status,
-                    reset_for_new_app_version, reset_overdue_triggers)
+                    reset_for_new_app_version, reset_overdue_triggers,
+                    sweep_pending_indicators)
 
                 loop = asyncio.get_running_loop()
                 try:
@@ -499,6 +500,22 @@ class Orchestrator:
                         logger.warning(
                             "Orchestrator: data maintenance state is %s — normal stages continue",
                             after["state"],
+                        )
+                else:
+                    # Maintenance is done, but a restart may still leave
+                    # indicator rows pending. Sweep them before Stage 3.
+                    try:
+                        swept = await loop.run_in_executor(
+                            None, sweep_pending_indicators
+                        )
+                        if swept > 0:
+                            logger.info(
+                                "Orchestrator: swept pending indicators for %d symbol(s)",
+                                swept,
+                            )
+                    except Exception as exc:
+                        logger.warning(
+                            "Orchestrator: pending indicator sweep failed: %s", exc
                         )
 
             # Stage 2a: daily update / bhavcopy (nightly only) ──────────

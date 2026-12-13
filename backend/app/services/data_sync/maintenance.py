@@ -41,7 +41,7 @@ from app.services.indicators import INDICATOR_VERSION
 
 logger = logging.getLogger(__name__)
 
-MAINTENANCE_VERSION = 1
+MAINTENANCE_VERSION = 2  # 2: sweep pending indicators at startup after a restart
 MAX_ATTEMPTS = 3
 
 JOB_KEY = "job.data_maintenance"
@@ -253,6 +253,50 @@ def _consume_force_retry() -> None:
     set_maintenance_value(FORCE_RETRY_KEY, "0")
     set_maintenance_value("state", "pending")
     set_maintenance_value("attempts", "0")
+
+
+def has_pending_indicators() -> bool:
+    """True when a daily row has a NULL indicator stamp.
+
+    Diagnostic helper only. It does not see a stale stamp, so it must not
+    gate the sweep.
+    """
+    from sqlalchemy import text
+
+    try:
+        with _SyncSessionLocal() as db:
+            row = db.execute(
+                text(
+                    "SELECT 1 FROM ticker_daily "
+                    "WHERE indicators_updated_at IS NULL LIMIT 1"
+                )
+            ).first()
+            return row is not None
+    except Exception as exc:
+        logger.warning("has_pending_indicators: %s", exc)
+        return False
+
+
+def sweep_pending_indicators() -> int:
+    """Sweep indicator rows left pending by a previous run. Never raises.
+
+    Covers both NULL stamps and stale stamps (a stamp older than the row
+    date). A restart after ``done`` skips Stage 3, so this repairs the
+    backlog before the normal stages run. Returns the swept symbol count,
+    0 when there is nothing to do, or -1 when the sweep failed.
+    """
+    try:
+        from app.services.data_sync.indicators import _run_indicator_sweep
+
+        summary = _run_indicator_sweep(
+            job_key="job.ticker_indicators", notify=True
+        )
+        swept = int((summary or {}).get("success", 0) or 0)
+        logger.info("sweep_pending_indicators: swept %d symbol(s)", swept)
+        return swept
+    except Exception as exc:
+        logger.warning("sweep_pending_indicators: %s", exc)
+        return -1
 
 
 def recompute_52w_ranges() -> int:
