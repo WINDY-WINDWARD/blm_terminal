@@ -288,8 +288,16 @@ def recompute_52w_ranges() -> int:
     now = datetime.now()
 
     def _as_datetime(value):
+        """Normalise a window date to ``datetime``.
+
+        A ``text()`` query bypasses the ORM type map, so SQLite returns the
+        stored DATE as an ISO string. Accept a string, a ``date`` or a
+        ``datetime``.
+        """
         if value is None or isinstance(value, datetime):
             return value
+        if isinstance(value, str):
+            return datetime.fromisoformat(value[:19])
         return datetime(value.year, value.month, value.day)
 
     updated = 0
