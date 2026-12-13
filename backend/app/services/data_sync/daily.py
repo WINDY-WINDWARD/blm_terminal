@@ -52,8 +52,6 @@ def _ticker_daily_update_sync() -> None:
     from app.models.ticker import TickerDaily
     from app.models.watchlist import WatchlistItem
     from app.services import ticker_warehouse
-    from app.workers.notification_cycles import _ticker_indicator_notification_cycle
-    from app.services.data_sync.scores import _ticker_scores_sync
 
     CATCH_UP_DAYS = 5  # look back at most this many weekdays
     BHAVCOPY_MIN_ROWS = 2000  # minimum rows expected from a valid bhavcopy
@@ -184,12 +182,33 @@ def _ticker_daily_update_sync() -> None:
     except Exception as e:
         logger.warning(f"ticker_daily_update_sync: watchlist staleness check failed: {e}")
 
+    _finish_daily_update(inserted_any)
+
+
+def _finish_daily_update(inserted_any: bool) -> None:
+    """Report the daily update result, then refresh indicators, alerts and scores.
+
+    The pending-indicator sweep runs first so the newest session has RSI
+    before the alert cycle reads it.  A sweep failure never blocks the
+    score refresh.
+    """
+    from app.jobs.runner import update_job_status_sync
+    from app.workers.notification_cycles import _ticker_indicator_notification_cycle
+    from app.services.data_sync.scores import _ticker_scores_sync
+
     update_job_status_sync(
         "job.ticker_daily_update", "running", progress=95,
         message="Running indicators and scores..." if inserted_any else "No new data",
     )
 
     if inserted_any:
+        try:
+            from app.services.data_sync.indicators import _run_indicator_sweep
+            # Report into the indicator job.  The daily job keeps its own
+            # running status until scores finish.
+            _run_indicator_sweep(job_key="job.ticker_indicators", notify=False)
+        except Exception:
+            logger.exception("ticker_daily_update_sync: indicator sweep failed")
         _ticker_indicator_notification_cycle()
         try:
             _ticker_scores_sync()

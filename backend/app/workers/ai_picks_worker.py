@@ -184,6 +184,16 @@ When you have finished all tool calls and are ready to finalize your answer, you
 ]
 </picks>
 </format>
+
+<output_format>
+End your reply with exactly one <picks>...</picks> block.
+Write strict JSON inside the block.
+Use double quotes.
+Escape inner quotes.
+Do not write newlines inside strings.
+Never write the tag name in the narration.
+Do not write prose after the block.
+</output_format>
 """
 
 VERIFIER_PROMPT = """<persona>
@@ -234,6 +244,16 @@ Output your final approved list of 2-3 setups strictly as a JSON array inside a 
 ]
 </verified_picks>
 </format>
+
+<output_format>
+End your reply with exactly one <verified_picks>...</verified_picks> block.
+Write strict JSON inside the block.
+Use double quotes.
+Escape inner quotes.
+Do not write newlines inside strings.
+Never write the tag name in the narration.
+Do not write prose after the block.
+</output_format>
 """
 
 EVALUATOR_PROMPT = """You are 'The Evaluator', a portfolio management AI specializing in swing trades.
@@ -369,6 +389,110 @@ def _balanced_json_candidates(text: str) -> list[str]:
     return candidates
 
 
+_MISSING = object()
+
+
+def _tag_blocks(content: str, tag: str) -> list[str]:
+    """Return the inner text of every <tag> block, in document order.
+
+    Each closing tag pairs with the nearest unpaired opening tag before it, so
+    a stray tag in prose cannot swallow the real block. An unclosed trailing
+    opening tag runs to the end of the text.
+    """
+    open_tag = f"<{tag}>"
+    close_tag = f"</{tag}>"
+    pattern = re.compile(rf"{re.escape(open_tag)}|{re.escape(close_tag)}")
+    pending: list[int] = []
+    blocks: list[tuple[int, str]] = []
+    for match in pattern.finditer(content):
+        if match.group(0) == open_tag:
+            pending.append(match.end())
+            continue
+        if pending:
+            start = pending.pop()
+            blocks.append((start, content[start:match.start()]))
+    if pending:
+        start = pending[-1]
+        blocks.append((start, content[start:]))
+    blocks.sort(key=lambda item: item[0])
+    return [inner for _, inner in blocks]
+
+
+def _try_json_loads(text: str, expected_type: type | tuple[type, ...] | None) -> Any:
+    """Return the parsed JSON value, or _MISSING when it is not valid."""
+    try:
+        value = json.loads(text)
+    except (json.JSONDecodeError, TypeError):
+        return _MISSING
+    if expected_type is not None and not isinstance(value, expected_type):
+        return _MISSING
+    return value
+
+
+def _json_openers_outside_strings(text: str) -> list[int]:
+    """Indices of ``[`` or ``{`` that are not inside a JSON string literal.
+
+    Without this guard a list inside a quoted string (``{"note": "use
+    [1, 2]"}``) is decoded as if it were the payload.
+    """
+    positions: list[int] = []
+    in_string = False
+    escaped = False
+    for index, char in enumerate(text):
+        if in_string:
+            if escaped:
+                escaped = False
+            elif char == "\\":
+                escaped = True
+            elif char == '"':
+                in_string = False
+            continue
+        if char == '"':
+            in_string = True
+        elif char in "[{":
+            positions.append(index)
+    return positions
+
+
+def _decode_json_value(text: str, expected_type: type | tuple[type, ...] | None) -> Any:
+    """Decode the last top-level JSON value with the stdlib decoder.
+
+    raw_decode ignores trailing prose and quotes that desync the brace
+    scanner. Openers are tried from the end backwards, first outside string
+    literals, then anywhere (an unbalanced quote in the prose can hide a
+    real payload from the strict pass). A value nested inside another decoded
+    value is skipped, so the enclosing structure wins.
+    """
+    decoder = json.JSONDecoder()
+    strict = _json_openers_outside_strings(text)
+    order = list(strict)
+    # Only an unbalanced quote count makes the strict pass blind to a real
+    # payload (prose quoting a fragment). With balanced quotes, anything
+    # inside a string stays narration.
+    if (text.count('"') - len(re.findall(r'\\"', text))) % 2:
+        strict_set = set(strict)
+        order += [i for i in range(len(text)) if text[i] in "[{" and i not in strict_set]
+    matches: list[tuple[int, int, Any]] = []
+    for index in reversed(order):
+        try:
+            value, end = decoder.raw_decode(text, index)
+        except json.JSONDecodeError:
+            continue
+        if expected_type is not None and not isinstance(value, expected_type):
+            continue
+        matches.append((index, end, value))
+    for index, end, value in matches:
+        nested = any(
+            other_start <= index
+            and end <= other_end
+            and (other_start, other_end) != (index, end)
+            for other_start, other_end, _ in matches
+        )
+        if not nested:
+            return value
+    return _MISSING
+
+
 def _extract_json_block(
     content: str,
     tag: str,
@@ -378,49 +502,42 @@ def _extract_json_block(
 
     The last balanced object/array wins when the model omits the required tags.
     ``expected_type`` rejects a structurally valid block of the wrong shape.
-    """
-    candidates: list[str] = []
 
-    tag_blocks = re.findall(
-        rf"<{re.escape(tag)}>(.*?)</{re.escape(tag)}>",
-        content,
-        re.DOTALL,
-    )
-    if not tag_blocks:
-        start_idx = content.rfind(f"<{tag}>")
-        if start_idx != -1:
-            tag_blocks = [content[start_idx + len(f"<{tag}>"):]]
+    Nearest-tag pairing stops a stray tag in prose from swallowing the real
+    block, and raw_decode ignores trailing prose and quotes that desync the
+    brace scanner.
+    """
+    tag_blocks = _tag_blocks(content, tag)
+    fences = re.findall(r"```(?:json)?\s*(.*?)```", content, re.DOTALL | re.IGNORECASE)
 
     for block in reversed(tag_blocks):
-        stripped = block.strip()
-        if stripped:
-            candidates.append(stripped)
-        candidates.extend(reversed(_balanced_json_candidates(block)))
+        value = _try_json_loads(block.strip(), expected_type)
+        if value is not _MISSING:
+            return value
 
-    fences = re.findall(r"```(?:json)?\s*(.*?)```", content, re.DOTALL | re.IGNORECASE)
     for fence in reversed(fences):
-        stripped = fence.strip()
-        if stripped:
-            candidates.append(stripped)
-        candidates.extend(reversed(_balanced_json_candidates(fence)))
+        value = _try_json_loads(fence.strip(), expected_type)
+        if value is not _MISSING:
+            return value
 
-    candidates.extend(reversed(_balanced_json_candidates(content)))
-    whole = content.strip()
-    if whole:
-        candidates.append(whole)
+    for block in reversed(tag_blocks):
+        value = _decode_json_value(block, expected_type)
+        if value is not _MISSING:
+            return value
 
-    seen: set[str] = set()
-    for candidate in candidates:
-        if candidate in seen:
-            continue
-        seen.add(candidate)
-        try:
-            parsed = json.loads(candidate)
-        except (json.JSONDecodeError, TypeError):
-            continue
-        if expected_type is not None and not isinstance(parsed, expected_type):
-            continue
-        return parsed
+    value = _decode_json_value(content, expected_type)
+    if value is not _MISSING:
+        return value
+
+    for source in [*reversed(tag_blocks), *reversed(fences), content]:
+        for candidate in reversed(_balanced_json_candidates(source)):
+            value = _try_json_loads(candidate, expected_type)
+            if value is not _MISSING:
+                return value
+
+    value = _try_json_loads(content.strip(), expected_type)
+    if value is not _MISSING:
+        return value
 
     expected_label = "any JSON value" if expected_type is None else str(expected_type)
     raise ValueError(
@@ -556,6 +673,23 @@ async def _run_agent_loop_retry(
     raise last_err
 
 
+def _build_reask_messages(messages: list[dict], reply: str, tag: str) -> list[dict]:
+    """Copy the conversation and ask once more for a single tagged JSON block."""
+    return [
+        *messages,
+        {"role": "assistant", "content": reply[-1500:]},
+        {
+            "role": "user",
+            "content": (
+                f"Your previous reply did not end with a valid <{tag}> block. "
+                f"Reply again and end with exactly one <{tag}>...</{tag}> block. "
+                "Strict JSON only inside the block, no prose before or after, "
+                "no nested tags."
+            ),
+        },
+    ]
+
+
 async def _call_hunter(db: AsyncSession, market_context: str = "") -> tuple[list[dict], str | None]:
     """Loop 1: Run hunt for picks. Returns (picks, error). Empty+None = no setups (legit)."""
     logger.info("Loop 1: Hunter starting")
@@ -586,11 +720,34 @@ async def _call_hunter(db: AsyncSession, market_context: str = "") -> tuple[list
     duration = int((time.time() - start_time) * 1000)
     try:
         picks = _extract_json_block(text, "picks", list)
-    except Exception as e:
-        _log_parse_failure("Hunter", e, text)
-        err_msg = f"Hunter output unparseable: {type(e).__name__}"
-        await _save_trace(db, "MULTI", "HUNTER", full_prompt, text, duration, "FAILED", err_msg)
-        return [], err_msg
+    except Exception as first_err:
+        # One bounded re-ask: only a JSON parse failure is retried here.
+        try:
+            text = await _run_agent_loop_retry(
+                messages=_build_reask_messages(messages, text, "picks"),
+                model=hunter_model,
+                system_prompt=sys_prompt,
+                label="Hunter",
+                reasoning_level=reasoning_level,
+                required_tag="picks",
+                expected_type=list,
+            )
+        except Exception as e:
+            duration = int((time.time() - start_time) * 1000)
+            err_msg = redact_text(str(e))
+            await _save_trace(db, "MULTI", "HUNTER", full_prompt, text, duration, "FAILED", err_msg)
+            return [], f"Hunter API failed after retries: {err_msg}"
+        duration = int((time.time() - start_time) * 1000)
+        try:
+            picks = _extract_json_block(text, "picks", list)
+        except Exception as second_err:
+            _log_parse_failure("Hunter", second_err, text)
+            err_msg = (
+                "Hunter output unparseable: "
+                f"attempt 1: {first_err} | attempt 2: {second_err}"
+            )
+            await _save_trace(db, "MULTI", "HUNTER", full_prompt, text, duration, "FAILED", err_msg)
+            return [], err_msg
 
     await _save_trace(db, "MULTI", "HUNTER", full_prompt, text, duration, "SUCCESS")
     return picks, None
@@ -627,11 +784,34 @@ async def _call_verifier(db: AsyncSession, proposed_picks: list[dict], market_co
     duration = int((time.time() - start_time) * 1000)
     try:
         picks = _extract_json_block(text, "verified_picks", list)
-    except Exception as e:
-        _log_parse_failure("Verifier", e, text)
-        err_msg = f"Verifier output unparseable: {type(e).__name__}"
-        await _save_trace(db, "MULTI", "VERIFIER", full_prompt, text, duration, "FAILED", err_msg)
-        return [], err_msg
+    except Exception as first_err:
+        # One bounded re-ask: only a JSON parse failure is retried here.
+        try:
+            text = await _run_agent_loop_retry(
+                messages=_build_reask_messages(messages, text, "verified_picks"),
+                model=verifier_model,
+                system_prompt=sys_prompt,
+                label="Verifier",
+                reasoning_level=reasoning_level,
+                required_tag="verified_picks",
+                expected_type=list,
+            )
+        except Exception as e:
+            duration = int((time.time() - start_time) * 1000)
+            err_msg = redact_text(str(e))
+            await _save_trace(db, "MULTI", "VERIFIER", full_prompt, text, duration, "FAILED", err_msg)
+            return [], f"Verifier API failed after retries: {err_msg}"
+        duration = int((time.time() - start_time) * 1000)
+        try:
+            picks = _extract_json_block(text, "verified_picks", list)
+        except Exception as second_err:
+            _log_parse_failure("Verifier", second_err, text)
+            err_msg = (
+                "Verifier output unparseable: "
+                f"attempt 1: {first_err} | attempt 2: {second_err}"
+            )
+            await _save_trace(db, "MULTI", "VERIFIER", full_prompt, text, duration, "FAILED", err_msg)
+            return [], err_msg
 
     await _save_trace(db, "MULTI", "VERIFIER", full_prompt, text, duration, "SUCCESS")
     return picks, None

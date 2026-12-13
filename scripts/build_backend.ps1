@@ -25,6 +25,15 @@ if (Test-Path ".venv\Scripts\python.exe") {
     Write-Host "No local .venv found. Assuming global environment (e.g., GitHub Actions runner)."
 }
 
+# Preflight: PyInstaller reports success even when the chosen interpreter lacks
+# the runtime deps. That shipped a 146 MB bundle without fastapi on 2026-12-13
+# and the app died at start with ModuleNotFoundError. Fail here instead.
+$DepCheck = & $PythonCmd -c "import fastapi, uvicorn; print(fastapi.__version__)" 2>&1
+if ($LASTEXITCODE -ne 0) {
+    throw "Backend build needs fastapi and uvicorn in '$PythonCmd'. Create backend/.venv or install backend requirements. PyInstaller would otherwise produce a bundle that crashes with ModuleNotFoundError. Last output: $DepCheck"
+}
+Write-Host "Backend runtime deps found (fastapi $DepCheck)."
+
 # Install PyInstaller if missing (gated: skips the network round-trip when the
 # local venv already has a working pyinstaller — the common case).
 $PyInstallerOk = $false

@@ -680,12 +680,13 @@ class TestMaintenanceState:
     def test_done_state_skips_the_work(self, memory_db, monkeypatch):
         from app.services.data_sync.maintenance import (
             JOB_KEY,
+            MAINTENANCE_VERSION,
             _ticker_maintenance_sync,
             set_maintenance_value,
         )
         from app.services.indicators import INDICATOR_VERSION
 
-        set_maintenance_value("version", "1")
+        set_maintenance_value("version", str(MAINTENANCE_VERSION))
         set_maintenance_value("indicator_version", str(INDICATOR_VERSION))
         set_maintenance_value("state", "done")
         statuses = []
@@ -811,6 +812,7 @@ class TestMaintenanceState:
 
     def test_resume_from_failed_stage(self, memory_db, monkeypatch):
         from app.services.data_sync.maintenance import (
+            MAINTENANCE_VERSION,
             _ticker_maintenance_sync,
             get_maintenance_status,
             set_maintenance_value,
@@ -832,7 +834,7 @@ class TestMaintenanceState:
         ]
         status = get_maintenance_status()
         assert status["state"] == "done"
-        assert status["version"] == 1
+        assert status["version"] == MAINTENANCE_VERSION
         assert status["stage"] == 9
         assert status["attempts"] == 0
         assert status["required"] is False
@@ -1450,3 +1452,150 @@ class TestRecompute52WeekRanges:
             assert row.high_52w_date == datetime.combine(days[4], time.min)
             assert row.low_52w_date == datetime.combine(days[0], time.min)
             assert row.high_52w_updated_at is not None
+
+
+# ---------------------------------------------------------------------------
+# Pending indicator sweep at startup
+# ---------------------------------------------------------------------------
+
+
+class TestPendingIndicatorSweep:
+    def test_has_pending_indicators_detects_null_rows(self, memory_db):
+        from app.services.data_sync.maintenance import has_pending_indicators
+
+        days = _sessions(2)
+        stamp = datetime(2026, 1, 5, 18, 0)
+        with memory_db.Session() as db:
+            db.add(_daily("AAA", days[0], indicators_updated_at=stamp))
+            db.add(_daily("AAA", days[1]))
+            db.commit()
+
+        assert has_pending_indicators() is True
+
+        with memory_db.Session() as db:
+            db.execute(
+                text(
+                    "UPDATE ticker_daily "
+                    "SET indicators_updated_at = CURRENT_TIMESTAMP"
+                )
+            )
+            db.commit()
+
+        assert has_pending_indicators() is False
+
+    def test_sweep_pending_indicators_clears_backlog(self, memory_db, monkeypatch):
+        from app.services.data_sync import indicators as ds_indicators
+        from app.services.data_sync import maintenance
+
+        with memory_db.Session() as db:
+            for i, day in enumerate(_sessions(70)):
+                db.add(_daily("AAA", day, 100.0 + i))
+            db.commit()
+
+        def recorder(*, job_key, notify=True):
+            assert job_key == "job.ticker_indicators"
+            assert notify is True
+            with memory_db.Session() as db:
+                pending = db.execute(
+                    text(
+                        "SELECT 1 FROM ticker_daily "
+                        "WHERE indicators_updated_at IS NULL LIMIT 1"
+                    )
+                ).first()
+                db.execute(
+                    text(
+                        "UPDATE ticker_daily "
+                        "SET indicators_updated_at = CURRENT_TIMESTAMP"
+                    )
+                )
+                db.commit()
+            if not pending:
+                return {}
+            return {"success": 1, "elapsed_s": 0.0, "rows_written": 70}
+
+        monkeypatch.setattr(ds_indicators, "_run_indicator_sweep", recorder)
+
+        assert maintenance.sweep_pending_indicators() == 1
+        assert maintenance.sweep_pending_indicators() == 0
+
+    def test_maintenance_version_two_requires_one_run(self, memory_db):
+        from app.services.data_sync.maintenance import (
+            get_maintenance_status,
+            set_maintenance_value,
+        )
+        from app.services.indicators import INDICATOR_VERSION
+
+        # The indicator generation is current, so only the repair-set
+        # version decides.
+        set_maintenance_value("indicator_version", str(INDICATOR_VERSION))
+        set_maintenance_value("version", "1")
+        assert get_maintenance_status()["required"] is True
+
+        set_maintenance_value("version", "2")
+        assert get_maintenance_status()["required"] is False
+
+    def test_stage_1b_calls_the_pending_sweep(self):
+        source = (ROOT / "app" / "orchestrator.py").read_text(encoding="utf-8")
+        # Deleting the else branch also deletes this marker.
+        sweep = source.index("None, sweep_pending_indicators")
+        guard = source.index("if need_maintenance:", 0, sweep)
+        indent = guard - (source.rfind("\n", 0, guard) + 1)
+
+        # The sweep must sit in the else branch: when maintenance is not
+        # needed, a restart can still leave a pending backlog. A sweep moved
+        # into the if branch would come before the outer else.
+        assert "\n" + " " * indent + "else:" in source[guard:sweep]
+        assert "_run_indicator_sweep" not in source
+
+    def test_sweep_runs_even_with_only_stale_stamps(self, memory_db, monkeypatch):
+        from app.services.data_sync import indicators as ds_indicators
+        from app.services.data_sync import maintenance
+
+        # A stale-only backlog: the stamp exists, but it is older than the
+        # row date. The null-only gate cannot see it.
+        day = date(2026, 3, 2)
+        with memory_db.Session() as db:
+            db.add(
+                _daily(
+                    "AAA",
+                    day,
+                    indicators_updated_at=datetime.combine(
+                        day - timedelta(days=1), time(18, 0)
+                    ),
+                )
+            )
+            db.commit()
+
+        calls: list[dict] = []
+
+        def recorder(**kwargs):
+            calls.append(kwargs)
+            return {"success": 2}
+
+        def _no_gate_query():
+            raise AssertionError("the sweep must not run a gate query")
+
+        monkeypatch.setattr(ds_indicators, "_run_indicator_sweep", recorder)
+        monkeypatch.setattr(maintenance, "_SyncSessionLocal", _no_gate_query)
+
+        assert maintenance.sweep_pending_indicators() == 2
+        assert calls == [{"job_key": "job.ticker_indicators", "notify": True}]
+
+    def test_sweep_returns_zero_when_clean(self, monkeypatch):
+        from app.services.data_sync import indicators as ds_indicators
+        from app.services.data_sync import maintenance
+
+        monkeypatch.setattr(ds_indicators, "_run_indicator_sweep", lambda **_: {})
+
+        assert maintenance.sweep_pending_indicators() == 0
+
+    def test_sweep_returns_minus_one_when_the_sweep_raises(self, monkeypatch):
+        from app.services.data_sync import indicators as ds_indicators
+        from app.services.data_sync import maintenance
+
+        def fail(**_):
+            raise RuntimeError("boom")
+
+        monkeypatch.setattr(ds_indicators, "_run_indicator_sweep", fail)
+
+        assert maintenance.sweep_pending_indicators() == -1
