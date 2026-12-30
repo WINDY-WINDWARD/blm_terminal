@@ -325,7 +325,12 @@ def get_streak_tracking(symbol: str) -> dict:
     days_since_52w_high = None
     if high_52w_date:
         today = rows_sorted[-1].date
-        days_since_52w_high = (today - high_52w_date).days
+        if hasattr(today, "date") and callable(today.date):
+            today = today.date()
+        high_day = high_52w_date
+        if hasattr(high_day, "date") and callable(high_day.date):
+            high_day = high_day.date()
+        days_since_52w_high = (today - high_day).days
 
     return {
         "symbol": symbol.upper(),

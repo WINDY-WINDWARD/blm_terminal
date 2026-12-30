@@ -142,6 +142,31 @@ async def get_data_maintenance_endpoint(
     }
 
 
+@router.get("/jobs/watchdogs", tags=["jobs"])
+async def get_watchdogs_endpoint() -> dict:
+    """Return the latest watchdog results for every data and scraper check."""
+    from app.services.watchdogs import get_latest_watchdogs, load_cached_watchdogs
+
+    await load_cached_watchdogs()
+    return get_latest_watchdogs()
+
+
+@router.post("/jobs/watchdogs/run", tags=["jobs"])
+async def run_watchdogs_endpoint() -> dict:
+    """Run all watchdog checks now and return the fresh results."""
+    from app.services.watchdogs import run_all_watchdogs
+
+    return await run_all_watchdogs()
+
+
+@router.get("/jobs/watchdogs/history", tags=["jobs"])
+async def get_watchdogs_history_endpoint() -> dict:
+    """Return the in-memory watchdog run history (last 20 runs)."""
+    from app.services.watchdogs import get_watchdog_history
+
+    return {"history": get_watchdog_history()}
+
+
 @router.get("/jobs/{job_key}", response_model=JobStatus, tags=["jobs"])
 async def get_job(job_key: str, db: AsyncSession = Depends(get_db)) -> JobStatus:
     """Get a specific job by job_key."""

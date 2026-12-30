@@ -45,8 +45,12 @@ def _validate_symbol(symbol: str) -> str:
     summary="iinvest client health",
 )
 async def iinvest_health() -> dict[str, Any]:
-    """Returns {configured, healthy, expires_at, last_error}."""
+    """Returns real client health, including an upstream data-API probe."""
     client = get_iinvest_client()
+    try:
+        await client.probe()
+    except Exception as exc:  # pragma: no cover - defensive
+        client._last_error = f"iinvest probe failed: {exc}"
     return client.health()
 
 

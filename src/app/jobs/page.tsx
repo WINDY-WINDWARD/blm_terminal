@@ -452,13 +452,145 @@ function DbStatsPanel({
   );
 }
 
+interface WatchdogResult {
+  id: string;
+  title: string;
+  category: string;
+  status: 'ok' | 'warning' | 'critical' | string;
+  summary: string;
+  evidence: Record<string, unknown>;
+  hint?: string | null;
+  duration_ms?: number;
+  checked_at?: string;
+}
+
+interface WatchdogsPayload {
+  overall_status: string;
+  counts: { ok: number; warning: number; critical: number };
+  total: number;
+  last_run: string | null;
+  duration_ms: number | null;
+  results: WatchdogResult[];
+  message?: string;
+}
+
+const WATCHDOG_STATUS_CLASS: Record<string, string> = {
+  ok: 'text-terminal-green border-terminal-green/50 bg-terminal-green/10',
+  warning: 'text-terminal-amber border-terminal-amber/50 bg-terminal-amber/10',
+  critical: 'text-terminal-red border-terminal-red/60 bg-terminal-red/10',
+  unknown: 'text-white/50 border-terminal-gray bg-white/5',
+};
+
+function WatchdogsPanel({
+  data,
+  loading,
+  error,
+  running,
+  expanded,
+  setExpanded,
+  onRun,
+}: {
+  data: WatchdogsPayload | null;
+  loading: boolean;
+  error: string | null;
+  running: boolean;
+  expanded: string | null;
+  setExpanded: (id: string | null) => void;
+  onRun: () => void;
+}) {
+  if (loading && !data) {
+    return <div className="text-terminal-amber animate-pulse text-xs">Loading watchdogs...</div>;
+  }
+  if (error && !data) {
+    return (
+      <div className="p-3 bg-terminal-red/10 border border-terminal-red text-terminal-red text-xs">
+        {error}
+      </div>
+    );
+  }
+  const results = data?.results ?? [];
+  const counts = data?.counts ?? { ok: 0, warning: 0, critical: 0 };
+  return (
+    <div className="space-y-4">
+      <div className="flex flex-wrap items-center justify-between gap-3 border border-terminal-gray bg-black/30 p-3">
+        <div className="flex flex-wrap items-center gap-4 text-xs">
+          <span className={`px-2 py-1 border text-[10px] font-bold uppercase tracking-wider ${WATCHDOG_STATUS_CLASS[data?.overall_status ?? 'unknown'] ?? WATCHDOG_STATUS_CLASS.unknown}`}>
+            {data?.overall_status ?? 'unknown'}
+          </span>
+          <span className="text-terminal-green">OK {counts.ok}</span>
+          <span className="text-terminal-amber">WARN {counts.warning}</span>
+          <span className="text-terminal-red">CRITICAL {counts.critical}</span>
+          <span className="text-white/50">
+            Last run: {data?.last_run ? new Date(data.last_run).toLocaleString() : 'never'}
+            {data?.duration_ms != null ? ` (${data.duration_ms} ms)` : ''}
+          </span>
+        </div>
+        <button
+          onClick={onRun}
+          disabled={running}
+          className="px-3 py-1 text-xs border border-terminal-amber text-terminal-amber hover:bg-terminal-amber hover:text-terminal-bg transition-colors disabled:opacity-40"
+        >
+          {running ? 'RUNNING...' : 'RUN ALL CHECKS'}
+        </button>
+      </div>
+      {error && (
+        <div className="p-2 bg-terminal-red/10 border border-terminal-red text-terminal-red text-xs">{error}</div>
+      )}
+      {results.length === 0 ? (
+        <div className="text-xs text-white/60 border border-terminal-gray p-4">
+          {data?.message ?? 'No watchdog results yet. Run all checks.'}
+        </div>
+      ) : (
+        <div className="space-y-1">
+          {results.map((r) => {
+            const isOpen = expanded === r.id;
+            return (
+              <div key={r.id} className="border border-terminal-gray/70 bg-black/20">
+                <button
+                  onClick={() => setExpanded(isOpen ? null : r.id)}
+                  className="w-full flex items-center gap-3 px-3 py-2 text-left hover:bg-white/5 transition-colors"
+                >
+                  <span className={`w-20 shrink-0 text-center px-1 py-0.5 border text-[10px] font-bold uppercase ${WATCHDOG_STATUS_CLASS[r.status] ?? WATCHDOG_STATUS_CLASS.unknown}`}>
+                    {r.status}
+                  </span>
+                  <span className="w-52 shrink-0 text-xs text-white">{r.title}</span>
+                  <span className="w-24 shrink-0 text-[10px] uppercase tracking-wider text-white/40">{r.category}</span>
+                  <span className="flex-1 text-xs text-white/75">{r.summary}</span>
+                  <span className="w-16 shrink-0 text-right text-[10px] text-white/40">{r.duration_ms ?? 0} ms</span>
+                  <span className="w-4 shrink-0 text-white/40">{isOpen ? '−' : '+'}</span>
+                </button>
+                {isOpen && (
+                  <div className="border-t border-terminal-gray/50 px-3 py-2 space-y-2">
+                    {r.hint && <div className="text-[11px] text-terminal-amber">Hint: {r.hint}</div>}
+                    <div>
+                      <div className="text-[10px] uppercase tracking-widest text-white/40 mb-1">Check ID: {r.id}</div>
+                      <pre className="text-[10px] text-white/70 bg-black/50 border border-terminal-gray/50 rounded p-2 overflow-x-auto whitespace-pre-wrap">
+                        {JSON.stringify(r.evidence, null, 2)}
+                      </pre>
+                    </div>
+                  </div>
+                )}
+              </div>
+            );
+          })}
+        </div>
+      )}
+    </div>
+  );
+}
+
 export default function JobsPage() {
   const [jobs, setJobs] = useState<Job[]>([]);
   const [loading, setLoading] = useState(true);
   const [triggering, setTriggering] = useState<string | null>(null);
   const [error, setError] = useState<string | null>(null);
 
-  const [activeTab, setActiveTab] = useState<'jobs' | 'stats' | 'dbstats' | 'history'>('jobs');
+  const [activeTab, setActiveTab] = useState<'jobs' | 'stats' | 'dbstats' | 'watchdogs' | 'history'>('jobs');
+  const [watchdogs, setWatchdogs] = useState<WatchdogsPayload | null>(null);
+  const [watchdogsLoading, setWatchdogsLoading] = useState(true);
+  const [watchdogsError, setWatchdogsError] = useState<string | null>(null);
+  const [runningWatchdogs, setRunningWatchdogs] = useState(false);
+  const [expandedWatchdog, setExpandedWatchdog] = useState<string | null>(null);
   const [executions, setExecutions] = useState<JobExecution[]>([]);
   const [executionsLoading, setExecutionsLoading] = useState(false);
   const [executionsError, setExecutionsError] = useState<string | null>(null);
@@ -508,6 +640,41 @@ export default function JobsPage() {
     const interval = setInterval(fetchJobs, 5000);
     return () => clearInterval(interval);
   }, [fetchJobs]);
+
+  const fetchWatchdogs = useCallback(async () => {
+    try {
+      const res = await fetch('/api/jobs/watchdogs');
+      if (!res.ok) throw new Error(`Watchdog request failed (${res.status})`);
+      const data = await res.json();
+      setWatchdogs(data);
+      setWatchdogsError(null);
+    } catch (err) {
+      setWatchdogsError(err instanceof Error ? err.message : 'Failed to load watchdogs');
+    } finally {
+      setWatchdogsLoading(false);
+    }
+  }, []);
+
+  const runWatchdogs = useCallback(async () => {
+    setRunningWatchdogs(true);
+    setWatchdogsError(null);
+    try {
+      const res = await fetch('/api/jobs/watchdogs/run', { method: 'POST' });
+      if (!res.ok) throw new Error(`Watchdog run failed (${res.status})`);
+      const data = await res.json();
+      setWatchdogs(data);
+    } catch (err) {
+      setWatchdogsError(err instanceof Error ? err.message : 'Failed to run watchdogs');
+    } finally {
+      setRunningWatchdogs(false);
+    }
+  }, []);
+
+  useEffect(() => {
+    fetchWatchdogs();
+    const interval = setInterval(fetchWatchdogs, 30000);
+    return () => clearInterval(interval);
+  }, [fetchWatchdogs]);
 
   const handleTrigger = async (jobKey: string) => {
     setTriggering(jobKey);
@@ -760,6 +927,10 @@ export default function JobsPage() {
                 ? 'Background task management'
                 : activeTab === 'stats'
                 ? 'Ticker warehouse statistics'
+                : activeTab === 'watchdogs'
+                ? 'Live data, scraper and pipeline health checks'
+                : activeTab === 'history'
+                ? 'Job execution history'
                 : 'Write-queue occupancy, throughput & silent alerts'}
             </p>
           </div>
@@ -776,6 +947,8 @@ export default function JobsPage() {
                   ? fetchStats
                   : activeTab === 'dbstats'
                   ? fetchDbLive
+                  : activeTab === 'watchdogs'
+                  ? fetchWatchdogs
                   : activeTab === 'history'
                   ? () => fetchExecutions(executionsJobFilter, executionsOffset)
                   : fetchJobs
@@ -820,6 +993,26 @@ export default function JobsPage() {
             DB Stats
           </button>
           <button
+            onClick={() => setActiveTab('watchdogs')}
+            className={`px-4 py-2 text-xs font-bold uppercase tracking-wider transition-colors flex items-center gap-2 ${
+              activeTab === 'watchdogs'
+                ? 'bg-terminal-amber text-terminal-bg'
+                : 'text-white/60 hover:text-white hover:bg-white/10'
+            }`}
+          >
+            Watchdogs
+            {(watchdogs?.counts.critical ?? 0) > 0 && (
+              <span className="px-1.5 py-0.5 text-[10px] leading-none bg-terminal-red text-white">
+                {watchdogs?.counts.critical}
+              </span>
+            )}
+            {(watchdogs?.counts.critical ?? 0) === 0 && (watchdogs?.counts.warning ?? 0) > 0 && (
+              <span className="px-1.5 py-0.5 text-[10px] leading-none bg-terminal-amber text-terminal-bg">
+                {watchdogs?.counts.warning}
+              </span>
+            )}
+          </button>
+          <button
             onClick={() => setActiveTab('history')}
             className={`px-4 py-2 text-xs font-bold uppercase tracking-wider transition-colors ${
               activeTab === 'history'
@@ -830,6 +1023,20 @@ export default function JobsPage() {
             History
           </button>
         </div>
+
+        {watchdogs && watchdogs.counts.critical > 0 && (
+          <div className="mb-4 p-3 bg-terminal-red/10 border border-terminal-red text-terminal-red text-xs flex items-center justify-between gap-3">
+            <span>
+              {watchdogs.counts.critical} system check{watchdogs.counts.critical === 1 ? '' : 's'} failing. Data may be stale or incomplete.
+            </span>
+            <button
+              onClick={() => setActiveTab('watchdogs')}
+              className="shrink-0 px-2 py-1 border border-terminal-red text-terminal-red hover:bg-terminal-red hover:text-white transition-colors"
+            >
+              VIEW WATCHDOGS
+            </button>
+          </div>
+        )}
 
         {error && (
           <div className="mb-4 p-3 bg-terminal-red/10 border border-terminal-red text-terminal-red text-xs">
@@ -939,6 +1146,16 @@ export default function JobsPage() {
               </table>
             </div>
           )
+        ) : activeTab === 'watchdogs' ? (
+          <WatchdogsPanel
+            data={watchdogs}
+            loading={watchdogsLoading}
+            error={watchdogsError}
+            running={runningWatchdogs}
+            expanded={expandedWatchdog}
+            setExpanded={setExpandedWatchdog}
+            onRun={runWatchdogs}
+          />
         ) : activeTab === 'dbstats' ? (
           <DbStatsPanel
             live={dbLive}

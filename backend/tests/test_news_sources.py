@@ -75,8 +75,12 @@ class TestNewsSources:
         ids = get_all_source_ids()
         assert len(ids) == len(ALL_SOURCES)
         assert "bloomberg-mkts" in ids
-        assert "moneycontrol" in ids
-        assert "coindesk" in ids
+        assert "et-markets" in ids
+        # Dead or blocked RSS feeds must not be advertised as configured sources.
+        assert "wsj-markets" not in ids
+        assert "moneycontrol" not in ids
+        assert "coindesk" not in ids
+        assert "finextra" not in ids
 
     def test_high_priority_sources(self):
         """Test that high priority sources are TIER_1 and TIER_2 only."""
@@ -90,7 +94,8 @@ class TestNewsSources:
         india_sources = get_india_sources()
         assert len(india_sources) > 0
         india_ids = [s.id for s in india_sources]
-        assert "moneycontrol" in india_ids
+        # MoneyControl RSS is frozen since 2024; the crawler covers it instead.
+        assert "moneycontrol" not in india_ids
         assert "et-markets" in india_ids
         assert "livemint" in india_ids
 

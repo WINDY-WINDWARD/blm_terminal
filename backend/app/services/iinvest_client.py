@@ -145,10 +145,19 @@ class IinvestClient:
     """Async client for iinvest.cogencis.com data APIs."""
 
     def __init__(self) -> None:
+        # Optional test/override client. Production clients are per event loop.
         self._http: httpx.AsyncClient | None = None
+        self._http_clients: dict[int, tuple[asyncio.AbstractEventLoop, httpx.AsyncClient]] = {}
         self._jwt: str | None = None
         self._jwt_expires_at: datetime | None = None
         self._last_error: str | None = None
+        self._last_http_status: int | None = None
+        self._last_checked_at: datetime | None = None
+        self._last_probe_mono = 0.0
+        # Set after Akamai rejects direct httpx (HTTP 403). Once set, data
+        # requests run inside the consent-gated warm browser on the iinvest
+        # origin, which carries the Akamai cookies and real browser TLS.
+        self._browser_mode = False
         # asyncio.Lock objects bind to the event loop that first uses them, but
         # the client is shared across loops (main lifespan loop + per-thread
         # worker loops via _run_async). The lock is therefore created lazily
@@ -169,33 +178,47 @@ class IinvestClient:
 
     # ── Lifecycle ──────────────────────────────────────────────────────────
 
+    def _get_http(self) -> httpx.AsyncClient:
+        """Return an httpx client bound to the running event loop."""
+        if self._http is not None:
+            return self._http
+        loop = asyncio.get_running_loop()
+        key = id(loop)
+        for lid, (other_loop, _client) in list(self._http_clients.items()):
+            if other_loop.is_closed():
+                self._http_clients.pop(lid, None)
+        entry = self._http_clients.get(key)
+        if entry is None or entry[0] is not loop:
+            client = httpx.AsyncClient(
+                headers=dict(DEFAULT_HEADERS),
+                timeout=httpx.Timeout(30.0, connect=10.0),
+                follow_redirects=False,
+            )
+            self._http_clients[key] = (loop, client)
+            return client
+        return entry[1]
+
     async def init(self) -> None:
         """Acquire the JWT and prepare the httpx client. Idempotent."""
         await self._init_locked()
 
     async def _init_locked(self) -> None:
-        if self._http is None:
-            self._http = httpx.AsyncClient(
-                headers=dict(DEFAULT_HEADERS),
-                timeout=httpx.Timeout(30.0, connect=10.0),
-                follow_redirects=False,
-            )
+        self._get_http()
         await self._ensure_jwt()
         if not self._jwt:
             self._last_error = "JWT unavailable (consent missing or harvest failed); skipping probe"
             logger.warning(self._last_error)
             return
-        # Validate the token with a cheap probe
-        try:
-            await self._http.get(
-                f"{IINVEST_BASE_URL}/api/v1/financials/peers/filters",
-                headers={"Authorization": f"Bearer {self._jwt}"},
-            )
-        except Exception as exc:
-            self._last_error = f"JWT probe failed: {exc}"
-            logger.warning(self._last_error)
+        # Validate the token with a cheap probe. probe() also tries the warm
+        # browser transport when direct httpx is blocked by Akamai (403).
+        await self.probe(min_interval_s=0)
 
     async def close(self) -> None:
+        current_loop = asyncio.get_running_loop()
+        for loop, client in list(self._http_clients.values()):
+            if loop is current_loop and not loop.is_closed():
+                await client.aclose()
+        self._http_clients.clear()
         if self._http is not None:
             await self._http.aclose()
             self._http = None
@@ -270,11 +293,10 @@ class IinvestClient:
         bundle passphrase. Falls back to automatic key recovery (§2.5) once
         when decryption fails (bundle rotated).
         """
-        if self._http is None:
-            raise RuntimeError("IinvestClient not initialized")
+        http = self._get_http()
 
         async def _attempt() -> dict[str, Any]:
-            resp = await self._http.post(IINVEST_LOGIN_URL)
+            resp = await http.post(IINVEST_LOGIN_URL)
             resp.raise_for_status()
             blob = (resp.json() or {}).get("data", "")
             if not blob:
@@ -333,14 +355,13 @@ class IinvestClient:
         import re
 
         try:
-            if self._http is None:
-                return False
-            home = await self._http.get(IINVEST_SITE_URL + "/")
+            http = self._get_http()
+            home = await http.get(IINVEST_SITE_URL + "/")
             home.raise_for_status()
             m = re.search(r"/_next/static/chunks/pages/_app-[\w.-]+\.js", home.text)
             if not m:
                 return False
-            js = await self._http.get(IINVEST_SITE_URL + m.group(0))
+            js = await http.get(IINVEST_SITE_URL + m.group(0))
             js.raise_for_status()
             km = re.search(r'AES\.decrypt\([^,]+,\s*["\']([A-Za-z0-9+/=]{44})["\']\)', js.text)
             if not km:
@@ -402,18 +423,85 @@ class IinvestClient:
     def jwt(self) -> str | None:
         return self._jwt
 
+    async def _fetch_via_browser(
+        self,
+        method: str,
+        url: str,
+        params: dict[str, Any] | None,
+        json_body: dict[str, Any] | None,
+        headers: dict[str, str],
+    ) -> tuple[int, str] | None:
+        """Run one data call inside the warm browser page (Akamai-safe)."""
+        from app.services.browser_harvester import warm_browser_fetch
+
+        full_url = url
+        if params:
+            sep = "&" if "?" in url else "?"
+            full_url = f"{url}{sep}{urllib.parse.urlencode(params, doseq=True)}"
+        raw = await warm_browser_fetch(
+            full_url, method=method, headers=headers, json_body=json_body,
+        )
+        if raw is None:
+            return None
+        return int(raw.get("status") or 0), str(raw.get("text") or "")
+
+    async def probe(self, min_interval_s: float = 60.0) -> None:
+        """Call a cheap data endpoint and record the real upstream status."""
+        if time.monotonic() - self._last_probe_mono < min_interval_s:
+            return
+        self._last_probe_mono = time.monotonic()
+        self._last_checked_at = datetime.now(timezone.utc)
+        if not await get_consent_status():
+            self._last_error = "Advanced Extraction consent not granted (Safe Mode)"
+            self._last_http_status = None
+            return
+        try:
+            http = self._get_http()
+            await self._ensure_jwt()
+            url = f"{IINVEST_BASE_URL}/api/v1/financials/peers/filters"
+            headers = {"Authorization": f"Bearer {self._jwt}"}
+            status_code: int | None = None
+            text = ""
+            if self._browser_mode:
+                br = await self._fetch_via_browser("GET", url, None, None, headers)
+                if br is not None:
+                    status_code, text = br
+            if status_code is None:
+                resp = await http.get(url, headers=headers)
+                status_code, text = resp.status_code, resp.text
+                if status_code == 403:
+                    br = await self._fetch_via_browser("GET", url, None, None, headers)
+                    if br is not None:
+                        self._browser_mode = True
+                        status_code, text = br
+            self._last_http_status = status_code
+            if status_code >= 400 or status_code == 0:
+                self._last_error = (
+                    f"iinvest iinvest.financial_peer_filters HTTP {status_code}: "
+                    f"{text[:160]}"
+                )
+            else:
+                self._last_error = None
+        except Exception as exc:
+            self._last_http_status = None
+            self._last_error = f"iinvest probe failed: {exc}"
+
     def health(self) -> dict[str, Any]:
-        # Healthy only with a live (non-expired) token — presence alone
-        # previously reported healthy while every call 401'd on stale JWTs.
+        # Healthy only with a live token AND a reachable data API.
         live = (
             self._jwt is not None
             and self._jwt_expires_at is not None
             and self._jwt_expires_at > datetime.now(timezone.utc)
         )
+        upstream_ok = self._last_http_status is not None and self._last_http_status < 400
         return {
             "configured": True,
-            "healthy": live,
+            "healthy": live and upstream_ok,
+            "reachable": upstream_ok,
+            "token_valid": live,
             "expires_at": self._jwt_expires_at.isoformat() if self._jwt_expires_at else None,
+            "last_http_status": self._last_http_status,
+            "last_checked_at": self._last_checked_at.isoformat() if self._last_checked_at else None,
             "last_error": self._last_error,
         }
 
@@ -445,21 +533,53 @@ class IinvestClient:
                 logger.warning("iinvest cache lookup failed for %s: %s", cache_key, e)
 
         async def _do() -> dict[str, Any]:
-            if self._http is None:
-                raise RuntimeError("IinvestClient not initialized")
+            http = self._get_http()
             await self._ensure_jwt()
             headers = {"Authorization": f"Bearer {self._jwt}"}
-            if method == "GET":
-                resp = await self._http.get(url, params=params, headers=headers)
-            else:
-                resp = await self._http.post(url, params=params, json=json_body, headers=headers)
-            if resp.status_code == 401:
+            resp = None
+            status_code: int | None = None
+            text = ""
+            used_browser = False
+            if self._browser_mode:
+                br = await self._fetch_via_browser(method, url, params, json_body, headers)
+                if br is not None:
+                    status_code, text = br
+                    used_browser = True
+            if status_code is None:
+                if method == "GET":
+                    resp = await http.get(url, params=params, headers=headers)
+                else:
+                    resp = await http.post(url, params=params, json=json_body, headers=headers)
+                status_code, text = resp.status_code, resp.text
+                if status_code == 403:
+                    # Akamai denies non-browser clients. Replay inside the
+                    # warm browser on the iinvest origin and remember the mode.
+                    br = await self._fetch_via_browser(method, url, params, json_body, headers)
+                    if br is not None:
+                        self._browser_mode = True
+                        status_code, text = br
+                        used_browser = True
+                        logger.info("iinvest: switched %s to browser transport", endpoint_name)
+            if status_code == 401:
                 # Force re-login on next call
                 self._jwt = None
                 self._jwt_expires_at = None
                 raise _Unauthorized(f"401 on {url}")
-            if resp.status_code >= 400:
-                raise RuntimeError(f"iinvest {endpoint_name} HTTP {resp.status_code}: {resp.text[:200]}")
+            if status_code >= 400 or status_code == 0:
+                self._last_http_status = status_code
+                self._last_error = (
+                    f"iinvest {endpoint_name} HTTP {status_code}: {text[:200]}"
+                )
+                raise RuntimeError(self._last_error)
+            self._last_http_status = status_code
+            self._last_error = None
+            if used_browser:
+                data = json.loads(text)
+                if not isinstance(data, dict):
+                    raise RuntimeError(
+                        f"iinvest {endpoint_name} returned non-object JSON"
+                    )
+                return data
             return resp.json()
 
         try:

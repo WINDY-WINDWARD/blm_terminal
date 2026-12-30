@@ -1011,6 +1011,20 @@ async def nse_unavailable_handler(request: Request, exc: NSEServiceUnavailableEr
     return JSONResponse(status_code=503, content={"error": str(exc)})
 
 
+@app.exception_handler(RuntimeError)
+async def iinvest_upstream_handler(request: Request, exc: RuntimeError) -> JSONResponse:
+    """Map upstream iinvest failures to an explicit 502 instead of a 500 crash."""
+    if not request.url.path.startswith("/api/iinvest"):
+        raise exc
+    return JSONResponse(
+        status_code=502,
+        content={
+            "error": "iinvest upstream unavailable",
+            "detail": str(exc)[:300],
+        },
+    )
+
+
 # Request / response logging — logs every HTTP call with method, path, status,
 # and latency so that all network activity appears in backend.log.
 # Registered after CORS so the CORS middleware is outermost in the stack.
