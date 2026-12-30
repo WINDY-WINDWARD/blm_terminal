@@ -13,6 +13,7 @@ Features:
 
 import asyncio
 import concurrent.futures
+import json
 import logging
 import os
 import queue
@@ -696,6 +697,50 @@ def _warm_worker() -> None:
                             pass
                     if not fut.done():
                         fut.set_result(val)
+                elif kind_job == "api":
+                    # Run the request inside the iinvest page so Akamai cookies
+                    # and the real browser TLS/JS fingerprint are used.
+                    req = json.loads(key or "{}")
+                    try:
+                        cur = page.url or ""
+                    except Exception:
+                        cur = ""
+                    if not cur.startswith("https://iinvest.cogencis.com"):
+                        page.goto(_WARM_PREWARM_URL, wait_until="domcontentloaded", timeout=30000)
+                        try:
+                            page.wait_for_load_state("domcontentloaded", timeout=10000)
+                            page.wait_for_timeout(2500)
+                        except Exception:
+                            pass
+                    # XHR is used instead of fetch(): Firefox blocks the
+                    # cross-origin fetch with CORS preflight, while the same
+                    # request through XMLHttpRequest succeeds from this origin.
+                    result = page.evaluate(
+                        """({url, method, headers, body}) => new Promise((resolve) => {
+                            try {
+                                const x = new XMLHttpRequest();
+                                x.open(method, url, true);
+                                x.timeout = 30000;
+                                for (const [k, v] of Object.entries(headers || {})) {
+                                    x.setRequestHeader(k, v);
+                                }
+                                x.onload = () => resolve({status: x.status, text: x.responseText});
+                                x.onerror = () => resolve({status: 0, text: 'XHR network error'});
+                                x.ontimeout = () => resolve({status: 0, text: 'XHR timeout'});
+                                x.send(body === null || body === undefined ? null : JSON.stringify(body));
+                            } catch (e) {
+                                resolve({status: 0, text: String(e)});
+                            }
+                        })""",
+                        {
+                            "url": url,
+                            "method": req.get("method", "GET"),
+                            "headers": req.get("headers") or {},
+                            "body": req.get("body"),
+                        },
+                    )
+                    if not fut.done():
+                        fut.set_result(result)
                 else:  # html
                     page.goto(url, wait_until="domcontentloaded", timeout=30000)
                     if key:  # key carries the selector for html jobs
@@ -765,6 +810,44 @@ def shutdown_warm_browser(timeout: float = 10.0) -> None:
     _WARM_READY.clear()
     _WARM_QUEUE = None
     _WARM_THREAD = None
+
+
+async def warm_browser_fetch(
+    url: str,
+    method: str = "GET",
+    headers: dict[str, str] | None = None,
+    json_body: Any = None,
+    timeout: float = 45.0,
+) -> dict[str, Any] | None:
+    """Fetch an iinvest data URL inside the warm Camoufox page.
+
+    Direct httpx calls are blocked by Akamai (HTTP 403) because they lack the
+    browser cookies and TLS fingerprint. Running fetch() from the iinvest
+    origin sends the same request as the SPA.
+
+    Returns {"status": int, "text": str}, or None when the warm browser is
+    unavailable or consent is not granted.
+    """
+    if not await get_consent_status():
+        return None
+    if not ensure_warm_browser("https://iinvest.cogencis.com/"):
+        return None
+    if not _WARM_READY.is_set():
+        ready = await asyncio.to_thread(_WARM_READY.wait, timeout)
+        if not ready:
+            return None
+    payload = json.dumps(
+        {"method": method, "headers": headers or {}, "body": json_body},
+        separators=(",", ":"),
+    )
+    try:
+        result = await _warm_submit("api", url, payload, None)
+    except Exception as exc:
+        logger.warning("WarmBrowser: api job failed: %s", exc)
+        return None
+    if not isinstance(result, dict):
+        return None
+    return result
 
 
 async def _warm_submit(kind: str, url: str, key: str | None, wait_selector: str | None) -> Any | None:

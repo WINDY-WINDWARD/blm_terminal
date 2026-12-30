@@ -128,6 +128,11 @@ class Orchestrator:
             asyncio.create_task(self._run_market_data_scheduler(), name="market-data-scheduler")
         )
 
+        # Data and scraper watchdogs — first pass after startup, then every 5 min.
+        self._asyncio_tasks.append(
+            asyncio.create_task(self._run_watchdogs_scheduler(), name="watchdogs-scheduler")
+        )
+
         # Kick off the startup pipeline in a background asyncio task so lifespan
         # can continue (MCP session manager must start before yield).
         self._asyncio_tasks.append(
@@ -136,6 +141,24 @@ class Orchestrator:
 
         logger.info("Orchestrator started — startup pipeline queued, nightly scheduler active at %02d:%02d IST",
                     _NIGHTLY_HOUR_IST, _NIGHTLY_MINUTE_IST)
+
+    async def _run_watchdogs_scheduler(self) -> None:
+        """Run data watchdogs every 5 minutes without blocking other work."""
+        from app.services.watchdogs import load_cached_watchdogs, run_all_watchdogs
+
+        try:
+            await load_cached_watchdogs()
+        except Exception:
+            pass
+        await asyncio.sleep(20)
+        while True:
+            try:
+                await run_all_watchdogs()
+            except asyncio.CancelledError:
+                raise
+            except Exception:
+                logger.exception("Orchestrator: watchdog cycle failed")
+            await asyncio.sleep(300)
 
     async def stop(self) -> None:
         """Cancel all orchestrator-owned asyncio tasks and stop all workers."""
@@ -375,12 +398,21 @@ class Orchestrator:
         from app.workers.notification_cycles import _notification_cycle_full
 
         if not _is_market_open():
-            logger.info("Orchestrator: Stage 6 skipped — market closed")
+            logger.info("Orchestrator: Stage 6 alerts skipped — market closed; capturing breakout snapshot")
+            # Alerts are intraday-only, but the post-market 52-week and volume
+            # gainer lists are final data. Capture them so repeat-breakout
+            # detection and the Watchdog freshness check stay current.
+            try:
+                from app.services.data_sync.breakout_snapshot import _capture_breakout_snapshot
+
+                await asyncio.to_thread(_capture_breakout_snapshot)
+            except Exception as exc:
+                logger.warning("Orchestrator: breakout snapshot capture failed: %s", exc)
             await update_job_status(
                 pipeline_job_key,
                 "running",
                 progress=88,
-                message="Stage 6/8: Market closed — alerts skipped",
+                message="Stage 6/8: Market closed — alerts skipped, breakout snapshot saved",
             )
             return
 
@@ -501,24 +533,22 @@ class Orchestrator:
                             after["state"],
                         )
 
-            # Stage 2a: daily update / bhavcopy (nightly only) ──────────
+            # Stage 2a: daily update / bhavcopy (both modes; sync skips
+            # itself outside the post-15:35 IST window).
             if not await _run_or_bail(dict(
                 stage_name="ticker_daily_update",
                 sub_jobs=[("job.ticker_daily_update", _ticker_daily_update_sync, True)],
                 progress_start=18, progress_end=28, stage_label="2a/8",
-                requires_mode={PipelineMode.NIGHTLY},
             )):
                 return
 
-            # ── Stage 2b: backfill (always) ───────────────────────────────
-            if not await _run_or_bail(dict(
-                stage_name="ticker_backfill",
-                sub_jobs=[("job.ticker_backfill", _ticker_backfill_sync, False)],
-                progress_start=30, progress_end=40, stage_label="2b/8",
-                on_complete=_startup_ticker_backfill_done.set,
-                skip_reason=maintenance_skip,
-            )):
-                return
+            # Stage 2b (backfill) runs in the background AFTER the pipeline
+            # releases data-dependent workers. A slow history scan must not
+            # hold indicators, scores or breakouts hostage.
+            await update_job_status(
+                pipeline_job_key, "running", progress=30,
+                message="Stage 2b/8: history backfill scheduled after pipeline",
+            )
 
             # ── Stage 2c: hourly 1h stale-check (always) ──────────────────
             if not await _run_or_bail(dict(
@@ -633,6 +663,7 @@ class Orchestrator:
                                     last_completed=now, next_trigger=next_trig,
                                     last_success=now)
             logger.info("Orchestrator: %s pipeline finished successfully", mode.value)
+            self._launch_background_backfill()
 
         except Exception:
             logger.exception("Orchestrator: %s pipeline failed", mode.value)
@@ -645,6 +676,46 @@ class Orchestrator:
             if not _startup_pipeline_done.is_set():
                 logger.warning("Orchestrator: Forcing _startup_pipeline_done.set() in finally block to prevent worker deadlock")
                 _startup_pipeline_done.set()
+
+    def _launch_background_backfill(self) -> None:
+        """Start the history backfill without blocking the pipeline gate."""
+        from app.backgroundtasks._runtime import (
+            _is_job_enabled,
+            _startup_ticker_backfill_done,
+        )
+        from app.jobs.runner import update_job_status
+        from app.services.data_sync.backfill import _ticker_backfill_sync
+
+        if not _is_job_enabled("job.ticker_backfill"):
+            _startup_ticker_backfill_done.set()
+            return
+        existing = getattr(self, "_backfill_task", None)
+        if existing is not None and not existing.done():
+            return
+
+        async def _runner() -> None:
+            try:
+                await update_job_status(
+                    "job.ticker_backfill", "running", progress=0,
+                    message="Background history backfill running...",
+                )
+                await asyncio.to_thread(_ticker_backfill_sync)
+                await update_job_status(
+                    "job.ticker_backfill", "idle", progress=100,
+                    message="ticker_backfill complete",
+                    last_success=datetime.now(timezone.utc),
+                )
+            except Exception as exc:
+                logger.exception("Orchestrator: background backfill failed")
+                await update_job_status(
+                    "job.ticker_backfill", "failed", progress=0,
+                    message=f"ticker_backfill failed: {exc}"[:128],
+                    error=str(exc)[:400],
+                )
+            finally:
+                _startup_ticker_backfill_done.set()
+
+        self._backfill_task = asyncio.create_task(_runner())
 
     # ------------------------------------------------------------------
     # Internal: pipeline runners

@@ -86,9 +86,13 @@ def _ticker_daily_update_sync() -> None:
         logger.info(f"ticker_daily_update_sync: market hours ({now_ist.strftime('%H:%M:%S %Z')}), waiting for post-market")
         return
 
+    if now_ist < now_ist.replace(hour=15, minute=35, second=0, microsecond=0):
+        logger.info("ticker_daily_update_sync: waiting for final EOD cutoff (15:35 IST)")
+        return
+
     # Build list of up to CATCH_UP_DAYS recent weekdays (newest first)
     candidates: list[date] = []
-    cursor = date.today()
+    cursor = now_ist.date()
     while len(candidates) < CATCH_UP_DAYS:
         if cursor.weekday() < 5:
             candidates.append(cursor)
@@ -100,11 +104,22 @@ def _ticker_daily_update_sync() -> None:
         progress_pct = int(20 + (i / len(candidates)) * 60)
 
         # Check if this date already has sufficient data — if so, skip it
-        # (but do NOT break: older dates may still have gaps)
+        # (but do NOT break: older dates may still have gaps). Today is never
+        # skipped on row count alone: intraday snapshots can exist for every
+        # symbol and still hold wrong open/close/volume. Require 2000 rows
+        # written by the official bhavcopy source instead.
         with _SyncSessionLocal() as db:
             row_count = db.query(func.count(TickerDaily.symbol)).filter(TickerDaily.date == target_date).scalar() or 0
+            official_count = db.query(func.count(TickerDaily.symbol)).filter(
+                TickerDaily.date == target_date,
+                TickerDaily.source == "bhavcopy",
+            ).scalar() or 0
 
-        if row_count >= BHAVCOPY_MIN_ROWS:
+        is_today = target_date == now_ist.date()
+        if is_today and official_count >= BHAVCOPY_MIN_ROWS:
+            logger.info(f"ticker_daily_update_sync: {date_str} already has {official_count} final bhavcopy rows — skipping")
+            continue
+        if not is_today and row_count >= BHAVCOPY_MIN_ROWS:
             logger.info(f"ticker_daily_update_sync: {date_str} already has {row_count} rows — skipping")
             continue
 

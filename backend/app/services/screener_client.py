@@ -714,7 +714,9 @@ class ScreenerClient:
         """
         cache_key = f"screener:trades:{warehouse_id}"
         cached = await get_cached_json(cache_key)
-        if cached:
+        if cached and any(
+            cached.get(k) for k in ("insider_trades", "bulk_deals", "block_deals")
+        ):
             logger.debug(f"Screener trades persistent cache hit for {warehouse_id}")
             return cached
 
@@ -742,7 +744,27 @@ class ScreenerClient:
 
         resp.raise_for_status()
 
-        parsed = _parse_trades_page(warehouse_id, resp.text)
+        # Screener redirects anonymous requests to /register/ with HTTP 200.
+        # Never turn that page into an empty trade list (and never cache it).
+        final_url = str(getattr(resp, "url", "") or "")
+        html = resp.text
+        if "/register" in final_url or "/login" in final_url:
+            from app.services.persistent_cache import delete_cached_json
+            await delete_cached_json(cache_key)
+            raise RuntimeError(
+                "Screener trades require an authenticated screener.in session"
+            )
+        if not any(
+            tab_id in html
+            for tab_id in ("trades-insider-trades", "trades-bulk-deals", "trades-block-deals")
+        ):
+            from app.services.persistent_cache import delete_cached_json
+            await delete_cached_json(cache_key)
+            raise RuntimeError(
+                "Screener trades page did not contain trade sections (login wall or layout change)"
+            )
+
+        parsed = _parse_trades_page(warehouse_id, html)
         await set_cached_json(cache_key, parsed, ttl_hours=24)
         return parsed
 

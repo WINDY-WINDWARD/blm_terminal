@@ -44,6 +44,8 @@ class DcfAssumptions(BaseModel):
 class ValuationResult(BaseModel):
     symbol: str
     cmp: float | None
+    cmp_source: str = "screener"
+    cmp_as_of: str | None = None
     currency: str = "INR"
 
     graham_number: float | None = None
@@ -346,6 +348,24 @@ async def get_valuation(
     data = await _fetch_valuation_data(symbol)
 
     cmp: float | None = data["cmp"]
+    cmp_source = "screener"
+    cmp_as_of: str | None = None
+    # Prefer the live NSE quote over Screener's delayed page price.
+    try:
+        from app.services.nse_client_async import nse_client_async
+
+        quote = await nse_client_async.get_symbol_data(symbol)
+        equity = (quote.get("equityResponse") or [{}])[0] if isinstance(quote, dict) else {}
+        live_price = (equity.get("tradeInfo") or {}).get("lastPrice")
+        if live_price in (None, 0):
+            live_price = (equity.get("metaData") or {}).get("closePrice")
+        if live_price:
+            cmp = float(live_price)
+            cmp_source = "nse_live"
+            cmp_as_of = equity.get("lastUpdateTime")
+    except Exception as exc:
+        logger.warning("valuation: live NSE quote unavailable for %s: %s", symbol, exc)
+
     eps: float | None = data["eps"]
     book_value: float | None = data["book_value"]
     dividend_rate: float | None = data["dividend_rate"]
@@ -425,6 +445,8 @@ async def get_valuation(
     result = ValuationResult(
         symbol=symbol,
         cmp=cmp,
+        cmp_source=cmp_source,
+        cmp_as_of=cmp_as_of,
         graham_number=graham,
         graham_upside_pct=_upside(graham, cmp) if cmp else None,
         dcf_value=dcf,

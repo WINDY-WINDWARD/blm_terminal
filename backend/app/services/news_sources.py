@@ -91,14 +91,6 @@ TIER1_FINANCIAL = [
         description="Bloomberg Markets news",
     ),
     NewsSource(
-        id="wsj-markets",
-        name="WSJ Markets",
-        url="https://feeds.a.dj.com/rss/RSSMarketsMain.xml",
-        category=SourceCategory.MARKETS,
-        tier=SourceTier.TIER_1,
-        description="Wall Street Journal Markets",
-    ),
-    NewsSource(
         id="cnbc-finance",
         name="CNBC Finance",
         url="https://search.cnbc.com/rs/search/combinedcms/view.xml?partnerId=wrss01&id=100003114",
@@ -110,14 +102,6 @@ TIER1_FINANCIAL = [
 
 # Tier 2: India
 TIER2_INDIA = [
-    NewsSource(
-        id="moneycontrol",
-        name="MoneyControl",
-        url="https://www.moneycontrol.com/rss/latestnews.xml",
-        category=SourceCategory.MARKETS,
-        tier=SourceTier.TIER_2,
-        description="MoneyControl India news",
-    ),
     NewsSource(
         id="et-markets",
         name="Economic Times",
@@ -187,14 +171,6 @@ TIER2_GLOBAL = [
         description="BBC Business",
     ),
     NewsSource(
-        id="nikkei-asia",
-        name="Nikkei Asia",
-        url="https://asia.nikkei.com/rss/feed/nar",
-        category=SourceCategory.MARKETS,
-        tier=SourceTier.TIER_2,
-        description="Nikkei Asia",
-    ),
-    NewsSource(
         id="cna",
         name="Channel News Asia",
         url="https://www.channelnewsasia.com/rssfeeds/8395986",
@@ -231,14 +207,6 @@ TIER2_GLOBAL = [
 # Tier 2: Crypto
 TIER2_CRYPTO = [
     NewsSource(
-        id="coindesk",
-        name="CoinDesk",
-        url="https://www.coindesk.com/arc/outboundfeeds/rss/",
-        category=SourceCategory.CRYPTO,
-        tier=SourceTier.TIER_2,
-        description="CoinDesk cryptocurrency news",
-    ),
-    NewsSource(
         id="cointelegraph",
         name="CoinTelegraph",
         url="https://cointelegraph.com/rss",
@@ -265,14 +233,6 @@ TIER2_TECH = [
         category=SourceCategory.TECH,
         tier=SourceTier.TIER_2,
         description="TechCrunch startup/tech news",
-    ),
-    NewsSource(
-        id="finextra",
-        name="Finextra",
-        url="https://www.finextra.com/rss/headlines.aspx",
-        category=SourceCategory.TECH,
-        tier=SourceTier.TIER_2,
-        description="Finextra fintech news",
     ),
     NewsSource(
         id="theverge",

@@ -42,6 +42,10 @@ REQUEST_DELAY_SECONDS = 3.0
 _IST = ZoneInfo("Asia/Kolkata")
 _MARKET_CLOSE_HOUR = 15
 _MARKET_CLOSE_MINUTE = 30
+# End-of-day candles are trusted only after this IST cutoff. Before it, NSE
+# charting/history can return a frozen intraday snapshot as a daily candle.
+_FINAL_CANDLE_HOUR = 15
+_FINAL_CANDLE_MINUTE = 35
 
 
 def get_last_trading_day() -> date:
@@ -58,22 +62,29 @@ def get_last_trading_day() -> date:
     now_ist = datetime.now(_IST)
     candidate = now_ist.date()
 
-    # If it's a weekday and market has closed, today is the last trading day
-    if candidate.weekday() < 5:
-        market_close = now_ist.replace(
-            hour=_MARKET_CLOSE_HOUR,
-            minute=_MARKET_CLOSE_MINUTE,
-            second=0,
-            microsecond=0,
-        )
-        if now_ist >= market_close:
-            return candidate
+    # Today counts as a completed session only after the final-candle cutoff.
+    if _today_session_is_final(now_ist):
+        return candidate
 
     # Step back to the most recent weekday
     candidate -= timedelta(days=1)
     while candidate.weekday() >= 5:
         candidate -= timedelta(days=1)
     return candidate
+
+
+def _today_session_is_final(now_ist: Optional[datetime] = None) -> bool:
+    """Return True only when final EOD candles for today are available."""
+    now = now_ist or datetime.now(_IST)
+    if now.weekday() >= 5:
+        return False
+    cutoff = now.replace(
+        hour=_FINAL_CANDLE_HOUR,
+        minute=_FINAL_CANDLE_MINUTE,
+        second=0,
+        microsecond=0,
+    )
+    return now >= cutoff
 
 
 def _get_session() -> Generator[Session, None, None]:
@@ -225,12 +236,18 @@ def _backfill_symbol_charting(
         logger.warning(f"backfill_symbol_charting: no candles returned for {symbol}")
         return 0
 
+    last_final_day = get_last_trading_day()
     rows = []
+    skipped_provisional = 0
     for c in candles:
         ts_ms = c.get("time_ms")
         if not ts_ms:
             continue
         dt = datetime.fromtimestamp(ts_ms / 1000, tz=timezone.utc).date()
+        if dt > last_final_day:
+            # Never store an intraday snapshot as a daily candle.
+            skipped_provisional += 1
+            continue
         close_val = float(c.get("close", 0))
         volume_val = int(c.get("volume", 0))
         # Approximate traded value: close * volume
@@ -249,6 +266,11 @@ def _backfill_symbol_charting(
             "created_at": datetime.now(),
         })
 
+    if skipped_provisional:
+        logger.info(
+            "backfill_symbol_charting: skipped %d provisional candle(s) for %s before final cutoff",
+            skipped_provisional, symbol,
+        )
     if not rows:
         return 0
 
@@ -335,6 +357,10 @@ def _backfill_symbol_equity_history(symbol: str, days: int) -> int:
     df["created_at"] = datetime.now()
 
     df["date"] = pd.to_datetime(df["date"], format="%d-%b-%Y").dt.date
+    df = df[df["date"] <= get_last_trading_day()]
+    if df.empty:
+        logger.info("backfill_symbol_equity: only provisional rows for %s, skipped", symbol)
+        return 0
 
     def clean_numeric(val):
         if pd.isna(val):
@@ -463,6 +489,16 @@ def bulk_update_via_bhavcopy(date_str: str, strict: bool = False) -> int:
     logger.info(f"bulk_update_via_bhavcopy: fetching {date_str}")
 
     try:
+        target_date = datetime.strptime(date_str, "%d-%m-%Y").date()
+    except ValueError:
+        target_date = None
+    if target_date is not None and target_date > get_last_trading_day():
+        logger.info(
+            "bulk_update_via_bhavcopy: %s is not final yet, skipping", date_str,
+        )
+        return 0
+
+    try:
         df = nsepython.get_bhavcopy(date_str)
     except Exception as e:
         logger.warning(f"bulk_update_via_bhavcopy: bhavcopy fetch failed for {date_str}: {e}")
@@ -490,12 +526,21 @@ def bulk_update_via_bhavcopy(date_str: str, strict: bool = False) -> int:
                 f"bhavcopy for {date_str} lacks columns {sorted(missing)}"
             )
         return 0
-    df["SERIES"] = df["SERIES"].str.strip()
+    # NSE bhavcopy cells carry leading/trailing spaces (" RELIANCE ",
+    # " EQ"). Unstripped symbols upsert as new rows and never fix existing
+    # candles, so strip both fields.
+    df["SYMBOL"] = df["SYMBOL"].astype(str).str.strip()
+    df["SERIES"] = df["SERIES"].astype(str).str.strip()
     df = df[df["SERIES"] == TICKER_SERIES_FILTER].copy()
 
     if df.empty:
         logger.warning(f"bulk_update_via_bhavcopy: no EQ series data for {date_str}")
         return 0
+
+    for col in ("OPEN_PRICE", "HIGH_PRICE", "LOW_PRICE", "CLOSE_PRICE",
+                "TTL_TRD_QNTY", "TURNOVER_LACS"):
+        if col in df.columns:
+            df[col] = pd.to_numeric(df[col], errors="coerce").fillna(0)
 
     df = df.rename(
         columns={
@@ -504,7 +549,7 @@ def bulk_update_via_bhavcopy(date_str: str, strict: bool = False) -> int:
             "HIGH_PRICE": "high",
             "LOW_PRICE": "low",
             "CLOSE_PRICE": "close",
-            "TURNOVER_LACS": "value",
+            "TURNOVER_LACS": "turnover_lacs",
             "TTL_TRD_QNTY": "volume",
         }
     )
@@ -512,6 +557,10 @@ def bulk_update_via_bhavcopy(date_str: str, strict: bool = False) -> int:
     parsed_date = datetime.strptime(date_str, "%d-%m-%Y").date()
     df["date"] = parsed_date
     df["series"] = TICKER_SERIES_FILTER
+    # Bhavcopy reports turnover in lakhs. Store traded value in rupees to
+    # match the other ingest paths.
+    df["value"] = df["turnover_lacs"] * 100000.0
+    df["volume"] = df["volume"].astype("int64")
     df["source"] = "bhavcopy"
     df["created_at"] = datetime.now()
 
@@ -561,6 +610,12 @@ def update_symbol_today(symbol: str, target_date: Optional[date] = None) -> int:
     """
     if target_date is None:
         target_date = date.today()
+    if target_date > get_last_trading_day():
+        logger.info(
+            "update_symbol_today: %s is not final yet for %s, skipping",
+            target_date, symbol,
+        )
+        return 0
 
     target_str = target_date.strftime("%d-%m-%Y")
 

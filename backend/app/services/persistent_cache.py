@@ -62,6 +62,17 @@ async def get_cached_json(key: str) -> dict[str, Any] | None:
 
     return None
 
+async def delete_cached_json(key: str) -> None:
+    """Remove one cached entry from L1 and SQLite."""
+    _L1_CACHE.pop(key, None)
+    try:
+        async with AsyncSessionLocal() as session:
+            await session.execute(delete(ApiCache).where(ApiCache.key == key))
+            await session.commit()
+    except Exception as exc:
+        logger.debug("Persistent cache delete failed for key %s: %s", key, exc)
+
+
 async def set_cached_json(key: str, data: dict[str, Any], ttl_hours: int = 24) -> None:
     """Store JSON data in the persistent cache with a TTL.
     Never lets a DB lock or write error crash the caller.
