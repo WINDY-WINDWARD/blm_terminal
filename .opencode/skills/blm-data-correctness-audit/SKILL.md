@@ -136,8 +136,8 @@ Test these, expecting HTTP 200 and sensible values:
 - `/ticker/streaks/RELIANCE`
 - `/ticker/momentum-score/RELIANCE` (must respond in under 2 seconds)
 - `/ticker/intraday/RELIANCE?interval=5m`, `1h`, `W`
-- `/ticker/change-ranges/RELIANCE`
-- `/ticker/52week-high`, `/ticker/52week-low`, `/ticker/volume-gainers`
+- `/market/change-ranges/RELIANCE`
+- `/market/52week-high`, `/market/52week-low`, `/market/volume-gainers`
 - `/ticker/screener`
 - `/stockuniverse?search=RELIANCE`
 
@@ -147,6 +147,8 @@ Common failure signatures and causes:
 - `504` after 60 seconds in `/ticker/momentum-score`: per-symbol DB queries and O(N²) percentile ranks. Read precomputed `ticker_scores` instead.
 - `is_stale=false` with wrong close: staleness checked only the date, not candle finality.
 - Intraday `400`: interval must be one of `1m, 5m, 15m, 30m, 1h, W, M`.
+- Intraday `404`: no NSE charting scripcode exists for the symbol.
+- Intraday `503`: NSE charting upstream failed. Retry later. Do not accept `200` with an empty list for a live 5m request.
 
 ## 5. Market, valuation, and fundamental checks
 
@@ -155,7 +157,7 @@ Run these live endpoints:
 - `/market/symbol-data/RELIANCE`
 - `/markets/symbol-data?symbol=RELIANCE`
 - `/market/change-ranges/RELIANCE`
-- `/markets/change-ranges` (batch)
+- `/markets/change-ranges?symbol=RELIANCE&symbol=TCS` (batch needs repeatable `symbol` query params)
 - `/markets/fiidii` (FII/DII must have latest trade date)
 - `/market/top-gainers?category=allSec`, `/market/top-losers`, `/market/52week-high`, `/market/52week-low`, `/market/volume-gainers`
 - `/market/largedeal-snapshot`
