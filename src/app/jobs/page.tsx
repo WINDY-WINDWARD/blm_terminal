@@ -637,7 +637,9 @@ export default function JobsPage() {
 
   useEffect(() => {
     fetchJobs();
-    const interval = setInterval(fetchJobs, 5000);
+    const interval = setInterval(() => {
+      if (!document.hidden) fetchJobs();
+    }, 15000);
     return () => clearInterval(interval);
   }, [fetchJobs]);
 
@@ -672,7 +674,9 @@ export default function JobsPage() {
 
   useEffect(() => {
     fetchWatchdogs();
-    const interval = setInterval(fetchWatchdogs, 30000);
+    const interval = setInterval(() => {
+      if (!document.hidden) fetchWatchdogs();
+    }, 60000);
     return () => clearInterval(interval);
   }, [fetchWatchdogs]);
 
@@ -751,9 +755,10 @@ export default function JobsPage() {
     fetchStats();
     fetchSymbolErrors();
     const interval = setInterval(() => {
+      if (document.hidden) return;
       fetchStats();
       fetchSymbolErrors();
-    }, 10000);
+    }, 30000);
     return () => clearInterval(interval);
   }, [activeTab, fetchStats, fetchSymbolErrors]);
 
@@ -805,8 +810,12 @@ export default function JobsPage() {
     if (activeTab !== 'dbstats') return;
     fetchDbLive();
     fetchDbAlerts();
-    const liveInterval = setInterval(fetchDbLive, 2000);
-    const alertsInterval = setInterval(fetchDbAlerts, 10000);
+    const liveInterval = setInterval(() => {
+      if (!document.hidden) fetchDbLive();
+    }, 5000);
+    const alertsInterval = setInterval(() => {
+      if (!document.hidden) fetchDbAlerts();
+    }, 30000);
     return () => {
       clearInterval(liveInterval);
       clearInterval(alertsInterval);
@@ -818,8 +827,8 @@ export default function JobsPage() {
     fetchExecutions(executionsJobFilter, executionsOffset);
     if (autoRefreshHistory) {
       const interval = setInterval(() => {
-        fetchExecutions(executionsJobFilter, executionsOffset);
-      }, 3000);
+        if (!document.hidden) fetchExecutions(executionsJobFilter, executionsOffset);
+      }, 10000);
       return () => clearInterval(interval);
     }
   }, [activeTab, fetchExecutions, executionsJobFilter, executionsOffset, autoRefreshHistory]);

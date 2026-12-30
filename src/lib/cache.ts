@@ -9,9 +9,17 @@ export interface CacheEntry<T> {
 class Cache {
   private store = new Map<string, CacheEntry<unknown>>();
 
+  private static readonly MAX_ENTRIES = 500;
+
   set<T>(key: string, data: T, ttlSeconds: number): void {
     const expiresAt = Date.now() + ttlSeconds * 1000;
+    this.store.delete(key);
     this.store.set(key, { data, expiresAt });
+    while (this.store.size > Cache.MAX_ENTRIES) {
+      const oldest = this.store.keys().next().value;
+      if (oldest === undefined) break;
+      this.store.delete(oldest);
+    }
   }
 
   get<T>(key: string): T | null {

@@ -56,7 +56,11 @@ def _capture_breakout_snapshot() -> None:
         _parse_volume_gainers,
     )
 
-    today = date.today()
+    from app.services.ticker_warehouse import get_last_trading_day
+
+    # Snapshots belong to the last completed session. Premarket runs must not
+    # store the prior session's lists under today's date.
+    today = get_last_trading_day()
 
     # 52-week high
     try:
@@ -121,6 +125,43 @@ def _insert_snapshot_rows(
         "breakout_snapshot: captured %d %s symbols for %s",
         len(rows), breakout_type, snapshot_date,
     )
+
+
+def repair_breakout_snapshot_dates() -> dict[str, int]:
+    """Move future-dated snapshots to the last completed session and dedupe."""
+    from app.services.ticker_warehouse import get_last_trading_day
+
+    last_day = get_last_trading_day()
+    with _SyncSessionLocal() as db:
+        future_rows = (
+            db.query(BreakoutSnapshot)
+            .filter(BreakoutSnapshot.snapshot_date > last_day)
+            .order_by(BreakoutSnapshot.id)
+            .all()
+        )
+        if not future_rows:
+            return {"moved": 0, "deleted": 0}
+        existing = {
+            (r.breakout_type, r.symbol)
+            for r in db.query(BreakoutSnapshot.breakout_type, BreakoutSnapshot.symbol)
+            .filter(BreakoutSnapshot.snapshot_date == last_day)
+            .all()
+        }
+        moved = 0
+        deleted = 0
+        for row in future_rows:
+            key = (row.breakout_type, row.symbol)
+            if key in existing:
+                db.delete(row)
+                deleted += 1
+            else:
+                row.snapshot_date = last_day
+                existing.add(key)
+                moved += 1
+        db.commit()
+    if moved or deleted:
+        logger.info("breakout_snapshot: repaired future dates moved=%s deleted=%s", moved, deleted)
+    return {"moved": moved, "deleted": deleted}
 
 
 def _generate_repeat_breakout_alerts(

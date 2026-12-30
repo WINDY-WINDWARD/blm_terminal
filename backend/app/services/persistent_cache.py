@@ -16,7 +16,17 @@ logger = logging.getLogger(__name__)
 
 # Fast in-memory L1 cache to avoid hitting SQLite altogether on rapid repeated clicks
 # { key: (parsed_data, expire_epoch) }
-_L1_CACHE: dict[str, tuple[dict[str, Any], float]] = {}
+from collections import OrderedDict as _OrderedDict
+
+_L1_CACHE: "_OrderedDict[str, tuple[dict[str, Any], float]]" = _OrderedDict()
+_L1_MAX_ENTRIES = 2000
+
+
+def _l1_put(key: str, value: tuple[dict[str, Any], float]) -> None:
+    _L1_CACHE[key] = value
+    _L1_CACHE.move_to_end(key)
+    while len(_L1_CACHE) > _L1_MAX_ENTRIES:
+        _L1_CACHE.popitem(last=False)
 
 async def get_cached_json(key: str) -> dict[str, Any] | None:
     """Retrieve parsed JSON from the persistent cache if not expired.
@@ -26,6 +36,7 @@ async def get_cached_json(key: str) -> dict[str, Any] | None:
     if key in _L1_CACHE:
         val, exp = _L1_CACHE[key]
         if now_epoch < exp:
+            _L1_CACHE.move_to_end(key)
             return val
         del _L1_CACHE[key]
 
@@ -41,7 +52,7 @@ async def get_cached_json(key: str) -> dict[str, Any] | None:
                 if record.expires_at > now:
                     try:
                         parsed = json.loads(record.payload)
-                        _L1_CACHE[key] = (parsed, record.expires_at.replace(tzinfo=timezone.utc).timestamp())
+                        _l1_put(key, (parsed, record.expires_at.replace(tzinfo=timezone.utc).timestamp()))
                         return parsed
                     except json.JSONDecodeError:
                         pass
@@ -85,7 +96,7 @@ async def set_cached_json(key: str, data: dict[str, Any], ttl_hours: int = 24) -
     expires_epoch = now_epoch + (ttl_hours * 3600)
 
     # Immediately populate L1 in-memory cache
-    _L1_CACHE[key] = (data, expires_epoch)
+    _l1_put(key, (data, expires_epoch))
 
     try:
         payload_str = json.dumps(data)

@@ -10,6 +10,9 @@ const nextConfig: NextConfig = {
   // The custom server binds 127.0.0.1 directly, so Next dev does not know the
   // hostname and blocks the HMR websocket as a cross-site request.
   allowedDevOrigins: ["127.0.0.1"],
+  experimental: {
+    optimizePackageImports: ["lucide-react", "recharts", "react-markdown"],
+  },
 };
 
 export default nextConfig;

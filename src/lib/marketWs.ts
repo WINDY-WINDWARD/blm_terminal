@@ -69,6 +69,18 @@ type ChangeRangesHandler = (symbol: string, data: ChangeRanges | null) => void;
 type SymbolDataHandler = (symbol: string, data: SymbolDataExtract | null) => void;
 type ConnectionHandler = (connected: boolean) => void;
 
+interface ListenerEntry<H> {
+  handler: H;
+  /** When set, the listener receives events only for these symbols. */
+  symbols: Set<string> | null;
+}
+
+function makeListenerFilter(symbols?: Iterable<string>): Set<string> | null {
+  if (symbols == null) return null;
+  if (typeof symbols === 'string') return new Set([symbols]);
+  return new Set(symbols);
+}
+
 interface PendingRequest {
   action: 'get_change_ranges' | 'get_symbol_data';
   symbols: string[];
@@ -115,9 +127,16 @@ class MarketWsService {
   private symbolDataCache = new Map<string, { data: SymbolDataExtract; expiresAt: number }>();
 
   // ── Listeners ───────────────────────────────────────────────────────────
-  private changeRangesListeners = new Set<ChangeRangesHandler>();
-  private symbolDataListeners = new Set<SymbolDataHandler>();
+  private changeRangesListeners = new Set<ListenerEntry<ChangeRangesHandler>>();
+  private symbolDataListeners = new Set<ListenerEntry<SymbolDataHandler>>();
   private connectionListeners = new Set<ConnectionHandler>();
+
+  // ── Pending notification batch ──────────────────────────────────────────
+  // Partials are coalesced per symbol and dispatched in one microtask so a
+  // burst of WS messages does not trigger one listener fan-out per message.
+  private pendingChangeRangesNotifies = new Map<string, ChangeRanges | null>();
+  private pendingSymbolDataNotifies = new Map<string, SymbolDataExtract | null>();
+  private notifyFlushScheduled = false;
 
   private constructor() {}
 
@@ -202,14 +221,22 @@ class MarketWsService {
     this.enqueueRequest(symbols, 'get_symbol_data');
   }
 
-  public onChangeRanges(handler: ChangeRangesHandler): () => void {
-    this.changeRangesListeners.add(handler);
-    return () => this.changeRangesListeners.delete(handler);
+  public onChangeRanges(handler: ChangeRangesHandler, symbols?: Iterable<string>): () => void {
+    const entry: ListenerEntry<ChangeRangesHandler> = {
+      handler,
+      symbols: makeListenerFilter(symbols),
+    };
+    this.changeRangesListeners.add(entry);
+    return () => this.changeRangesListeners.delete(entry);
   }
 
-  public onSymbolData(handler: SymbolDataHandler): () => void {
-    this.symbolDataListeners.add(handler);
-    return () => this.symbolDataListeners.delete(handler);
+  public onSymbolData(handler: SymbolDataHandler, symbols?: Iterable<string>): () => void {
+    const entry: ListenerEntry<SymbolDataHandler> = {
+      handler,
+      symbols: makeListenerFilter(symbols),
+    };
+    this.symbolDataListeners.add(entry);
+    return () => this.symbolDataListeners.delete(entry);
   }
 
   public onConnectionChange(handler: ConnectionHandler): () => void {
@@ -248,6 +275,9 @@ class MarketWsService {
     this.changeRangesListeners.clear();
     this.symbolDataListeners.clear();
     this.connectionListeners.clear();
+    this.pendingChangeRangesNotifies.clear();
+    this.pendingSymbolDataNotifies.clear();
+    this.notifyFlushScheduled = false;
   }
 
   // ── Internals ───────────────────────────────────────────────────────────
@@ -589,7 +619,7 @@ class MarketWsService {
           expiresAt: Date.now() + CHANGE_RANGES_TTL_MS,
         });
       }
-      this.notifyChangeRanges(msg.symbol, data);
+      this.queueChangeRangesNotify(msg.symbol, data);
     } else {
       // The server's WS handler extracts the {ltp, pChange,
       // yearHigh, yearLow} fields from the raw NSE payload
@@ -603,18 +633,61 @@ class MarketWsService {
           expiresAt: Date.now() + SYMBOL_DATA_TTL_MS,
         });
       }
-      this.notifySymbolData(msg.symbol, data);
+      this.queueSymbolDataNotify(msg.symbol, data);
     }
   }
 
   // ── Notify helpers ──────────────────────────────────────────────────────
 
+  private queueChangeRangesNotify(symbol: string, data: ChangeRanges | null): void {
+    this.pendingChangeRangesNotifies.set(symbol, data);
+    this.scheduleNotifyFlush();
+  }
+
+  private queueSymbolDataNotify(symbol: string, data: SymbolDataExtract | null): void {
+    this.pendingSymbolDataNotifies.set(symbol, data);
+    this.scheduleNotifyFlush();
+  }
+
+  private scheduleNotifyFlush(): void {
+    if (this.notifyFlushScheduled) return;
+    this.notifyFlushScheduled = true;
+    // Native microtask: not affected by fake timers in tests.
+    Promise.resolve().then(() => {
+      this.notifyFlushScheduled = false;
+      this.flushNotifications();
+    });
+  }
+
+  private flushNotifications(): void {
+    if (this.pendingChangeRangesNotifies.size > 0) {
+      const batch = Array.from(this.pendingChangeRangesNotifies);
+      this.pendingChangeRangesNotifies.clear();
+      for (const [symbol, data] of batch) {
+        this.notifyChangeRanges(symbol, data);
+      }
+    }
+    if (this.pendingSymbolDataNotifies.size > 0) {
+      const batch = Array.from(this.pendingSymbolDataNotifies);
+      this.pendingSymbolDataNotifies.clear();
+      for (const [symbol, data] of batch) {
+        this.notifySymbolData(symbol, data);
+      }
+    }
+  }
+
   private notifyChangeRanges(symbol: string, data: ChangeRanges | null): void {
-    for (const h of this.changeRangesListeners) h(symbol, data);
+    for (const entry of this.changeRangesListeners) {
+      if (entry.symbols && !entry.symbols.has(symbol)) continue;
+      entry.handler(symbol, data);
+    }
   }
 
   private notifySymbolData(symbol: string, data: SymbolDataExtract | null): void {
-    for (const h of this.symbolDataListeners) h(symbol, data);
+    for (const entry of this.symbolDataListeners) {
+      if (entry.symbols && !entry.symbols.has(symbol)) continue;
+      entry.handler(symbol, data);
+    }
   }
 
   private notifyConnection(connected: boolean): void {

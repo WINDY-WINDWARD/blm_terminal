@@ -20,7 +20,7 @@ import requests
 import nsepython
 from sqlalchemy import and_, func, select
 from sqlalchemy.dialects.sqlite import insert as sqlite_insert
-from sqlalchemy.orm import Session
+from sqlalchemy.orm import Session, aliased
 
 from app.models.ticker import TickerDaily, TickerIntraday
 from app.models.stockuniverse import StockUniverse
@@ -37,7 +37,7 @@ NSE_HISTORICAL_URL = "https://www.nseindia.com/api/historicalOR/generateSecurity
 TICKER_SERIES_FILTER = "EQ"
 DEFAULT_BACKFILL_DAYS = 365
 MIN_EXPECTED_ROWS = 200  # ~1 year of trading days
-REQUEST_DELAY_SECONDS = 3.0
+REQUEST_DELAY_SECONDS = 0.25
 
 _IST = ZoneInfo("Asia/Kolkata")
 _MARKET_CLOSE_HOUR = 15
@@ -73,6 +73,58 @@ def get_last_trading_day() -> date:
     return candidate
 
 
+def cleanup_overlapping_bhavcopy_sources() -> int:
+    """Delete nse_charting rows already covered by an official bhavcopy row."""
+    with _get_session() as db:
+        b = aliased(TickerDaily)
+        deleted = (
+            db.query(TickerDaily)
+            .filter(
+                TickerDaily.source == "nse_charting",
+                db.query(b)
+                .filter(
+                    b.date == TickerDaily.date,
+                    b.symbol == TickerDaily.symbol,
+                    b.series == TickerDaily.series,
+                    b.source == "bhavcopy",
+                )
+                .exists(),
+            )
+            .delete(synchronize_session=False)
+        )
+        db.commit()
+    if deleted:
+        logger.info("ticker_warehouse: removed %s overlapping nse_charting rows", deleted)
+    return int(deleted or 0)
+
+
+def get_intraday_reference_start(interval: str, last_trading_day: Optional[date] = None) -> datetime:
+    """Return the earliest timestamp that counts as current for an interval.
+
+    Premarket and post-close runs must use the last completed session, not
+    ``date.today()``. Weekly and monthly candles count as current when their
+    timestamp falls in the last completed period of the last trading session.
+    """
+    day = last_trading_day or get_last_trading_day()
+    if interval == "1h":
+        return datetime.combine(day, datetime.min.time().replace(hour=9, minute=15))
+    next_day = day + timedelta(days=1)
+    while next_day.weekday() >= 5:
+        next_day += timedelta(days=1)
+    if interval == "W":
+        period_start = day - timedelta(days=day.weekday())
+        same_period = next_day.isocalendar()[:2] == day.isocalendar()[:2]
+        if same_period:
+            period_start -= timedelta(days=7)
+        return datetime.combine(period_start, datetime.min.time())
+    if interval == "M":
+        period_start = day.replace(day=1)
+        if (next_day.year, next_day.month) == (day.year, day.month):
+            period_start = (period_start - timedelta(days=1)).replace(day=1)
+        return datetime.combine(period_start, datetime.min.time())
+    return datetime.combine(day, datetime.min.time())
+
+
 def _today_session_is_final(now_ist: Optional[datetime] = None) -> bool:
     """Return True only when final EOD candles for today are available."""
     now = now_ist or datetime.now(_IST)
@@ -106,7 +158,7 @@ def _refresh_nse_session() -> None:
     """Re-initialize NSE session by fetching homepage to get fresh cookies."""
     try:
         _session.get("https://www.nseindia.com/", timeout=15)
-        time.sleep(2)
+        time.sleep(0.2)
     except Exception as e:
         logger.debug(f"_refresh_nse_session: failed to refresh session: {e}")
 
@@ -589,6 +641,17 @@ def bulk_update_via_bhavcopy(date_str: str, strict: bool = False) -> int:
                 },
             )
             db.execute(stmt)
+        # Official bhavcopy rows supersede earlier fallback candles for the
+        # same date. Remove overlapping nse_charting rows only.
+        symbols = [r["symbol"] for r in rows]
+        for i in range(0, len(symbols), 500):
+            chunk_symbols = symbols[i : i + 500]
+            db.query(TickerDaily).filter(
+                TickerDaily.date == parsed_date,
+                TickerDaily.series == TICKER_SERIES_FILTER,
+                TickerDaily.source == "nse_charting",
+                TickerDaily.symbol.in_(chunk_symbols),
+            ).delete(synchronize_session=False)
         db.commit()
 
     logger.info(f"bulk_update_via_bhavcopy: upserted {len(rows)} rows for {date_str}")
@@ -943,7 +1006,22 @@ def get_latest_daily_rsi(symbols: list[str]) -> dict[str, float]:
     return out
 
 
+_warehouse_status_cache: tuple[float, dict] | None = None
+_WAREHOUSE_STATUS_TTL_S = 30.0
+
+
 def get_warehouse_status() -> dict:
+    """Return cached warehouse statistics (30 s TTL)."""
+    global _warehouse_status_cache
+    now = time.time()
+    if _warehouse_status_cache and now - _warehouse_status_cache[0] < _WAREHOUSE_STATUS_TTL_S:
+        return _warehouse_status_cache[1]
+    stats = _compute_warehouse_status()
+    _warehouse_status_cache = (now, stats)
+    return stats
+
+
+def _compute_warehouse_status() -> dict:
     """Get warehouse statistics."""
     last_trading_day = get_last_trading_day()
 
@@ -1060,9 +1138,6 @@ def get_warehouse_status() -> dict:
 
         # --- Intraday stats (1h / W / M) ---
         intraday_stats: dict[str, dict] = {}
-        today = datetime.now().date()
-        today_0915 = datetime.combine(today, datetime.min.time().replace(hour=9, minute=15))
-
         for interval in ("1h", "W", "M"):
             iv_total = db.execute(
                 select(func.count(TickerIntraday.id))
@@ -1086,15 +1161,30 @@ def get_warehouse_status() -> dict:
                     )
                 ).scalar() or 0
 
-                if interval == "1h":
-                    iv_watchlist_current = db.execute(
-                        select(func.count(func.distinct(TickerIntraday.symbol)))
-                        .where(
+                reference_day = last_trading_day
+                if interval in ("W", "M"):
+                    latest_full_ts = db.execute(
+                        select(func.max(TickerIntraday.timestamp)).where(
                             TickerIntraday.interval == interval,
-                            TickerIntraday.symbol.in_(watchlist_symbols_list),
-                            TickerIntraday.timestamp >= today_0915,
+                            TickerIntraday.timestamp.in_(
+                                select(TickerIntraday.timestamp)
+                                .where(TickerIntraday.interval == interval)
+                                .group_by(TickerIntraday.timestamp)
+                                .having(func.count() >= 100)
+                            ),
                         )
-                    ).scalar() or 0
+                    ).scalar()
+                    if latest_full_ts is not None:
+                        reference_day = latest_full_ts.date()
+                reference_start = get_intraday_reference_start(interval, reference_day)
+                iv_watchlist_current = db.execute(
+                    select(func.count(func.distinct(TickerIntraday.symbol)))
+                    .where(
+                        TickerIntraday.interval == interval,
+                        TickerIntraday.symbol.in_(watchlist_symbols_list),
+                        TickerIntraday.timestamp >= reference_start,
+                    )
+                ).scalar() or 0
 
                 iv_symbols_with_indicators = db.execute(
                     select(func.count(func.distinct(TickerIntraday.symbol)))

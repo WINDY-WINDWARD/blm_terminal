@@ -4,7 +4,7 @@ from datetime import date
 from typing import Optional
 
 import pandas as pd
-from sqlalchemy import select
+from sqlalchemy import select, text
 
 from app.models.ticker import TickerDaily
 from app.models.stockuniverse import StockUniverse
@@ -89,6 +89,36 @@ def get_returns(symbol: str, target_date: Optional[date] = None) -> dict:
     }
 
 
+def _period_returns_map(period: str) -> dict[str, tuple[float, date]]:
+    """Return {symbol: (pct_return, latest_date)} for one period in one query."""
+    days = TRADING_DAYS.get(period, TRADING_DAYS["1m"])
+    span = days + 1
+    stmt = text(
+        """
+        WITH ranked AS (
+            SELECT symbol, date, close,
+                   ROW_NUMBER() OVER (PARTITION BY symbol ORDER BY date DESC) AS rn
+            FROM ticker_daily
+        )
+        SELECT symbol,
+               MAX(CASE WHEN rn = 1 THEN date END) AS latest_date,
+               MAX(CASE WHEN rn = 1 THEN close END) AS end_close,
+               MAX(CASE WHEN rn = :span THEN close END) AS start_close
+        FROM ranked
+        WHERE rn IN (1, :span)
+        GROUP BY symbol
+        """
+    )
+    with _SyncSessionLocal() as db:
+        rows = db.execute(stmt, {"span": span}).fetchall()
+    out: dict[str, tuple[float, date]] = {}
+    for symbol, latest_date, end_close, start_close in rows:
+        if start_close in (None, 0) or end_close is None or latest_date is None:
+            continue
+        out[symbol] = (((end_close - start_close) / start_close) * 100, latest_date)
+    return out
+
+
 def get_returns_bulk(symbols: list[str]) -> list[dict]:
     """Get returns for multiple symbols."""
     return [get_returns(symbol) for symbol in symbols]
@@ -113,20 +143,11 @@ def get_universe_returns(
     if not days:
         days = TRADING_DAYS["1m"]
 
-    with _SyncSessionLocal() as db:
-        symbols_stmt = select(TickerDaily.symbol).distinct()
-        symbols = [s for s in db.execute(symbols_stmt).scalars().all()]
-
-    results = []
-    for symbol in symbols:
-        ret = get_returns(symbol)
-        ret_val = ret.get(period)
-        if ret_val is not None:
-            results.append({
-                "symbol": symbol,
-                "return": ret_val,
-                "latest_date": ret["latest_date"],
-            })
+    ret_map = _period_returns_map(period)
+    results = [
+        {"symbol": symbol, "return": ret_val, "latest_date": latest_date}
+        for symbol, (ret_val, latest_date) in ret_map.items()
+    ]
 
     results.sort(key=lambda x: x.get("return", 0) or 0, reverse=(order == "desc"))
 
@@ -164,15 +185,13 @@ def get_sector_returns(period: str = "1m") -> list[dict]:
             sector = "Unknown"
         symbol_sector[symbol] = sector
 
+    ret_map = _period_returns_map(period)
     sector_data: dict[str, list[float]] = {}
     for symbol in symbol_sector:
-        ret = get_returns(symbol)
-        ret_val = ret.get(period)
-        if ret_val is not None:
+        entry = ret_map.get(symbol)
+        if entry is not None:
             sector = symbol_sector[symbol]
-            if sector not in sector_data:
-                sector_data[sector] = []
-            sector_data[sector].append(ret_val)
+            sector_data.setdefault(sector, []).append(entry[0])
 
     results = []
     for sector, returns in sector_data.items():

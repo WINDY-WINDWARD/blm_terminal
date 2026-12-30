@@ -140,9 +140,6 @@ async def start_all_workers() -> list[threading.Thread]:
         t.start()
         _worker_threads.append(t)
         logger.info("start_all_workers: spawned %s", t.name)
-        # Stagger launches so all workers don't simultaneously hammer the DB
-        # at startup. 500 ms per worker = 4.5 s spread across 10 workers.
-        await asyncio.sleep(0.5)
     return _worker_threads
 
 

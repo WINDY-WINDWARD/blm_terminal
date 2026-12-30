@@ -203,11 +203,9 @@ async def throttled_nse_call(
             c_key,
             id(inflight_future),
         )
-        try:
-            return await inflight_future
-        except Exception:
-            logger.debug("In-flight request for '%s' failed, will retry", c_key)
-            del _inflight[c_key]
+        # A waiter receives the same result or the same exception as the
+        # in-flight caller. It must not delete the entry and re-run the work.
+        return await inflight_future
 
     inflight_future = running_loop.create_future()
     _inflight[c_key] = inflight_future

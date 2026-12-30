@@ -52,7 +52,7 @@ def _ticker_intraday_update_sync(
             always fetch full history (from_ts=0).
 
     Called from workers/orchestrator. Loops symbols, calls backfill_intraday_symbol()
-    for each, logs counts. 1 s delay between symbols to avoid NSE charting API rate limits.
+    for each, logs counts. 0.1 s delay between batches to avoid NSE charting API rate limits.
     """
     from app.backgroundtasks._runtime import _shutdown_event
     from app.jobs.runner import update_job_status_sync
@@ -144,7 +144,7 @@ def _ticker_intraday_update_sync(
                     logger.warning("[intraday_worker] %s failed: %s", sym, exc)
                     errors += 1
 
-        sleep(1.0)
+        sleep(0.1)
 
     logger.info(
         "[intraday_worker] done — %s, %d errors",
@@ -281,7 +281,7 @@ def _ticker_intraday_hourly_stale_check_sync() -> None:
         except Exception as exc:
             logger.warning("[hourly_stale_check] %s failed: %s", symbol, exc)
             errors += 1
-        sleep(1.0)
+        sleep(0.1)
 
     update_job_status_sync(
         "job.ticker_intraday_hourly_stale_check",

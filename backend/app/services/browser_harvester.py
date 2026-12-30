@@ -619,7 +619,7 @@ def _warm_worker() -> None:
     try:
         page.goto(_WARM_PREWARM_URL, wait_until="domcontentloaded", timeout=30000)
         try:
-            page.wait_for_timeout(3000)
+            page.wait_for_timeout(300)
         except Exception:
             pass
     except Exception as e:
@@ -675,7 +675,7 @@ def _warm_worker() -> None:
                     if not cur.startswith(url):
                         page.goto(url, wait_until="networkidle", timeout=30000)
                         try:
-                            page.wait_for_timeout(3000)
+                            page.wait_for_timeout(300)
                         except Exception:
                             pass
                     if wait_selector:
@@ -689,7 +689,7 @@ def _warm_worker() -> None:
                         try:
                             page.reload(wait_until="networkidle", timeout=30000)
                             try:
-                                page.wait_for_timeout(3000)
+                                page.wait_for_timeout(300)
                             except Exception:
                                 pass
                             val = page.evaluate(f"localStorage.getItem({repr(key)})")
@@ -709,7 +709,7 @@ def _warm_worker() -> None:
                         page.goto(_WARM_PREWARM_URL, wait_until="domcontentloaded", timeout=30000)
                         try:
                             page.wait_for_load_state("domcontentloaded", timeout=10000)
-                            page.wait_for_timeout(2500)
+                            page.wait_for_timeout(250)
                         except Exception:
                             pass
                     # XHR is used instead of fetch(): Firefox blocks the
@@ -921,7 +921,7 @@ async def harvest_local_storage(url: str, key: str, wait_selector: str | None = 
                 with Camoufox(headless=True) as browser:
                     page = browser.new_page()
                     page.goto(url, wait_until="networkidle", timeout=30000)
-                    page.wait_for_timeout(3000)
+                    page.wait_for_timeout(300)
                     if wait_selector:
                         try:
                             page.wait_for_selector(wait_selector, timeout=5000)
@@ -952,7 +952,7 @@ async def harvest_local_storage(url: str, key: str, wait_selector: str | None = 
                     )
                     page = context.new_page()
                     page.goto(url, wait_until="networkidle", timeout=30000)
-                    page.wait_for_timeout(3000)
+                    page.wait_for_timeout(300)
                     if wait_selector:
                         try:
                             page.wait_for_selector(wait_selector, timeout=5000)

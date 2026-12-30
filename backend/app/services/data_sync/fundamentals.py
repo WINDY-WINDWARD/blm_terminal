@@ -22,7 +22,8 @@ Design (polite + resumable, screener.in is throttled and login-walled):
   10 consecutive failures, ``max_batches`` reached, an overall runtime cap,
   or app shutdown (clean exit between batches).
 - ``ScreenerClient.get_company`` already applies a 24h persistent cache and
-  the shared screener throttle; an extra 1s politeness sleep is added here.
+  the shared screener throttle. Per-symbol fetches run concurrently, bounded
+  by ``asyncio.Semaphore(FUNDAMENTALS_CONCURRENCY)``.
 - Writes go through the serial write queue (``PRIO_BULK_DATA``) into
   ``ticker_screener_snapshot.market_cap`` and ``market_category_stocks``
   (market_cap / net_profit / net_profit_yoy). ``market_local`` picks the
@@ -33,6 +34,7 @@ from __future__ import annotations
 
 import asyncio
 import logging
+import os
 import re
 import time
 from datetime import datetime, timezone
@@ -42,11 +44,19 @@ from sqlalchemy import func, select
 
 logger = logging.getLogger(__name__)
 
+def _env_int(name: str, default: int) -> int:
+    try:
+        return int(os.environ.get(name, default))
+    except (TypeError, ValueError):
+        return default
+
+
 TASK_NAME = "fundamentals"
-POLITENESS_SLEEP_S = 1.0
+FUNDAMENTALS_CONCURRENCY = 5
 MAX_CONSECUTIVE_FAILURES = 10
 # Loop-until-caught-up caps: one constant each (see plan tradeoff note).
-MAX_BATCHES_PER_RUN = 10
+DEFAULT_BATCH_LIMIT = _env_int("FUNDAMENTALS_BATCH_LIMIT", 500)
+MAX_BATCHES_PER_RUN = _env_int("FUNDAMENTALS_MAX_BATCHES_PER_RUN", 50)
 BUSY_BACKOFF_S = 300.0
 MAX_RUN_SECONDS = 45 * 60
 # Load-gate thresholds (read from write-queue telemetry, never from SQLite).
@@ -316,53 +326,72 @@ async def _run_fundamentals_batch(
     consecutive_failures = 0
     last_symbol: str | None = after_cursor
 
-    for idx, symbol in enumerate(symbols, 1):
-        try:
-            company = await screener_client.get_company(symbol)
-            ratios = company.get("ratios", {}) or {}
-            mcap = parse_mcap_cr(ratios.get("market_cap"))
+    semaphore = asyncio.Semaphore(FUNDAMENTALS_CONCURRENCY)
 
-            np_latest: float | None = None
-            np_yoy: float | None = None
+    async def _fetch_symbol(symbol: str) -> tuple[str, dict[str, Any] | None, Exception | None]:
+        """Fetch one symbol's fundamentals under the concurrency semaphore."""
+        async with semaphore:
             try:
-                html = await screener_client.get_company_html(symbol)
-                from bs4 import BeautifulSoup
+                company = await screener_client.get_company(symbol)
+                ratios = company.get("ratios", {}) or {}
+                mcap = parse_mcap_cr(ratios.get("market_cap"))
 
-                all_q = _parse_all_quarters(BeautifulSoup(html, "lxml"))
-                np_latest, np_yoy = compute_np_yoy(all_q)
-            except Exception:
-                logger.debug("fundamentals_sync: quarterly parse failed for %s", symbol, exc_info=True)
+                np_latest: float | None = None
+                np_yoy: float | None = None
+                try:
+                    html = await screener_client.get_company_html(symbol)
+                    from bs4 import BeautifulSoup
 
-            if mcap is not None or np_yoy is not None or np_latest is not None:
-                enriched.append({
-                    "symbol": symbol,
-                    "market_cap": mcap,
-                    "net_profit": np_latest,
-                    "net_profit_yoy": np_yoy,
-                })
-                stats["enriched"] += 1
-            else:
-                stats["skipped"] += 1
-            consecutive_failures = 0
-        except Exception as exc:
-            stats["failed"] += 1
-            consecutive_failures += 1
-            logger.debug("fundamentals_sync: %s failed: %s", symbol, exc)
-            if consecutive_failures >= MAX_CONSECUTIVE_FAILURES:
-                logger.warning(
-                    "fundamentals_sync: %d consecutive failures — aborting run "
-                    "(likely login wall / outage), cursor kept at %s",
-                    consecutive_failures, last_symbol,
-                )
-                stats["aborted"] = True
-                break
-        finally:
+                    all_q = _parse_all_quarters(BeautifulSoup(html, "lxml"))
+                    np_latest, np_yoy = compute_np_yoy(all_q)
+                except Exception:
+                    logger.debug("fundamentals_sync: quarterly parse failed for %s", symbol, exc_info=True)
+
+                if mcap is not None or np_yoy is not None or np_latest is not None:
+                    return symbol, {
+                        "symbol": symbol,
+                        "market_cap": mcap,
+                        "net_profit": np_latest,
+                        "net_profit_yoy": np_yoy,
+                    }, None
+                return symbol, None, None
+            except Exception as exc:
+                return symbol, None, exc
+
+    processed_count = 0
+    for wave_start in range(0, len(symbols), FUNDAMENTALS_CONCURRENCY):
+        if stats["aborted"]:
+            break
+        wave = symbols[wave_start:wave_start + FUNDAMENTALS_CONCURRENCY]
+        results = await asyncio.gather(*(_fetch_symbol(sym) for sym in wave))
+        for symbol, row, exc in results:
             stats["processed"] += 1
+            processed_count += 1
             last_symbol = symbol
-
-        if idx % 10 == 0:
-            logger.info("fundamentals_sync: %d/%d symbols processed", idx, len(symbols))
-        await asyncio.sleep(POLITENESS_SLEEP_S)
+            if exc is not None:
+                stats["failed"] += 1
+                consecutive_failures += 1
+                logger.debug("fundamentals_sync: %s failed: %s", symbol, exc)
+                if consecutive_failures >= MAX_CONSECUTIVE_FAILURES:
+                    logger.warning(
+                        "fundamentals_sync: %d consecutive failures — aborting run "
+                        "(likely login wall / outage), cursor kept at %s",
+                        consecutive_failures, last_symbol,
+                    )
+                    stats["aborted"] = True
+                    break
+            else:
+                if row is not None:
+                    enriched.append(row)
+                    stats["enriched"] += 1
+                else:
+                    stats["skipped"] += 1
+                consecutive_failures = 0
+            if processed_count % 10 == 0:
+                logger.info(
+                    "fundamentals_sync: %d/%d symbols processed",
+                    processed_count, len(symbols),
+                )
 
     from app.database import AsyncSessionLocal as _AsyncSessionLocal
 
@@ -372,7 +401,7 @@ async def _run_fundamentals_batch(
 
 
 async def _fundamentals_sync_async(
-    batch_limit: int = 120,
+    batch_limit: int = DEFAULT_BATCH_LIMIT,
     max_batches: int = MAX_BATCHES_PER_RUN,
     run_timeout_s: float = MAX_RUN_SECONDS,
 ) -> dict[str, int]:
@@ -559,7 +588,7 @@ async def _store_enriched_chunks(
     return last_written
 
 
-def _fundamentals_sync(batch_limit: int = 120) -> None:
+def _fundamentals_sync(batch_limit: int = DEFAULT_BATCH_LIMIT) -> None:
     """Sync wrapper (worker-thread context): screener fundamentals backfill."""
     from app.backgroundtasks._runtime import _run_async
     from app.jobs.runner import update_job_status_sync

@@ -1,5 +1,5 @@
 ﻿import { atom } from 'jotai';
-import { atomWithStorage } from 'jotai/utils';
+import { atomFamily, atomWithStorage } from 'jotai/utils';
 import type { FundsData } from '@/lib/openalgo';
 import type { NewsArticle } from '@/lib/newsSocket';
 import type { ActiveIndicator } from '@/lib/indicators/types';
@@ -46,6 +46,28 @@ declare global {
 const getLocalStorage = () =>
   typeof window !== 'undefined' ? window.localStorage : undefined;
 
+const PERSIST_DEBOUNCE_MS = 200;
+
+interface PendingPersistWrite {
+  value: unknown;
+  timer: ReturnType<typeof setTimeout>;
+}
+
+const pendingPersistWrites = new Map<string, PendingPersistWrite>();
+
+function flushPersistWrite(key: string, newValue: unknown): void {
+  const storage = getLocalStorage();
+  const serialized = JSON.stringify(newValue);
+  if (storage) {
+    storage.setItem(key, serialized);
+  }
+  // Eagerly backup to Electron's disk-based store if in desktop environment.
+  // Store the raw localStorage string so preload.js can restore it verbatim.
+  if (typeof window !== 'undefined' && window.electronAPI?.setStoredItem) {
+    window.electronAPI.setStoredItem(key, serialized).catch(() => {});
+  }
+}
+
 export const persistentStorage = {
   getItem: <V>(key: string, initialValue: V): V => {
     const storage = getLocalStorage();
@@ -59,16 +81,24 @@ export const persistentStorage = {
     }
   },
   setItem: <V>(key: string, newValue: V): void => {
-    const storage = getLocalStorage();
-    if (storage) {
-      storage.setItem(key, JSON.stringify(newValue));
+    const pending = pendingPersistWrites.get(key);
+    if (pending) {
+      pending.value = newValue;
+      return;
     }
-    // Eagerly backup to Electron's disk-based store if in desktop environment
-    if (typeof window !== 'undefined' && window.electronAPI?.setStoredItem) {
-      window.electronAPI.setStoredItem(key, newValue).catch(() => {});
-    }
+    const timer = setTimeout(() => {
+      const latest = pendingPersistWrites.get(key);
+      pendingPersistWrites.delete(key);
+      if (latest) flushPersistWrite(key, latest.value);
+    }, PERSIST_DEBOUNCE_MS);
+    pendingPersistWrites.set(key, { value: newValue, timer });
   },
   removeItem: (key: string): void => {
+    const pending = pendingPersistWrites.get(key);
+    if (pending) {
+      clearTimeout(pending.timer);
+      pendingPersistWrites.delete(key);
+    }
     const storage = getLocalStorage();
     if (storage) {
       storage.removeItem(key);
@@ -103,7 +133,7 @@ export interface AuthState {
 }
 
 /** User info persisted in localStorage (token lives in HTTP-only cookie) */
-export const authAtom = atomWithStorage<AuthState | null>('terminal.auth', null);
+export const authAtom = atomWithStorage<AuthState | null>('terminal.auth', null, persistentStorage);
 
 export const isAuthenticatedAtom = atom((get) => get(authAtom) !== null);
 
@@ -111,6 +141,7 @@ export const isAuthenticatedAtom = atom((get) => get(authAtom) !== null);
 export const advancedScrapingConsentAtom = atomWithStorage<boolean | null>(
   'terminal.advancedScrapingConsent',
   null,
+  persistentStorage,
 );
 
 // ─── First-Launch Onboarding ────────────────────────────────────────────────
@@ -119,6 +150,7 @@ export const advancedScrapingConsentAtom = atomWithStorage<boolean | null>(
 export const onboardingCompletedAtom = atomWithStorage<boolean>(
   'terminal.onboarding.v1',
   false,
+  persistentStorage,
 );
 
 /** Guided tutorial lifecycle: pending → active → done */
@@ -127,6 +159,7 @@ export type TutorialStatus = 'pending' | 'active' | 'done';
 export const tutorialStatusAtom = atomWithStorage<TutorialStatus>(
   'terminal.tutorial.v1',
   'pending',
+  persistentStorage,
 );
 
 export const widgetTourQueueAtom = atom<WidgetTourRequest[]>([]);
@@ -175,13 +208,14 @@ export const DEFAULT_ACTIVE_PANELS: Record<string, string> = {
 export const activePanelsAtom = atomWithStorage<Record<string, string>>(
   'terminal.activePanels',
   DEFAULT_ACTIVE_PANELS,
+  persistentStorage,
 );
 
-export const panelCountAtom = atomWithStorage<PanelCount>('terminal.panelCount', 4);
+export const panelCountAtom = atomWithStorage<PanelCount>('terminal.panelCount', 4, persistentStorage);
 
-export const panelSizesAtom = atomWithStorage<PanelSplitSizes | null>('terminal.panelSizes', null);
+export const panelSizesAtom = atomWithStorage<PanelSplitSizes | null>('terminal.panelSizes', null, persistentStorage);
 
-export const focusedPanelAtom = atomWithStorage<string>('terminal.focusedPanel', 'panel-1');
+export const focusedPanelAtom = atomWithStorage<string>('terminal.focusedPanel', 'panel-1', persistentStorage);
 
 // ─── Panel Selection & Merging ────────────────────────────────────────────────
 
@@ -197,6 +231,7 @@ export interface MergedGroup {
 export const mergedGroupsAtom = atomWithStorage<Record<string, MergedGroup>>(
   'terminal.mergedGroups',
   {},
+  persistentStorage,
 );
 
 /**
@@ -291,10 +326,10 @@ export function validateMergeSelection(
 // ─── Global Active Symbol ─────────────────────────────────────────────────────
 
 /** The currently active trading symbol — global across tabs via localStorage */
-export const activeSymbolAtom = atomWithStorage<string>('terminal.activeSymbol', 'RELIANCE');
+export const activeSymbolAtom = atomWithStorage<string>('terminal.activeSymbol', 'RELIANCE', persistentStorage);
 
 /** The currently active exchange — global across tabs via localStorage */
-export const activeExchangeAtom = atomWithStorage<string>('terminal.activeExchange', 'NSE');
+export const activeExchangeAtom = atomWithStorage<string>('terminal.activeExchange', 'NSE', persistentStorage);
 
 /**
  * Per-chart symbol overrides keyed by panelId. When a chart panel has an
@@ -311,6 +346,7 @@ type ChartOverridesUpdate = ChartOverrides | ((prev: ChartOverrides) => ChartOve
 const chartSymbolOverridesBaseAtom = atomWithStorage<ChartOverrides>(
   'terminal.chartOverrides',
   {},
+  persistentStorage,
 );
 /** Read-guarded view: corrupt localStorage (string/null/array from manual
  * edits or truncated writes) degrades to {} instead of throwing in every
@@ -345,6 +381,7 @@ type CompanyOverridesUpdate = CompanyOverrides | ((prev: CompanyOverrides) => Co
 const companySymbolOverridesBaseAtom = atomWithStorage<CompanyOverrides>(
   'terminal.companyOverrides',
   {},
+  persistentStorage,
 );
 export const companySymbolOverridesAtom = atom(
   (get): CompanyOverrides => {
@@ -370,6 +407,13 @@ export const companySymbolOverridesAtom = atom(
 /** Live tick data keyed by "SYMBOL.EXCHANGE" — updated by marketWs */
 export const tickDataAtom = atom<Record<string, TickData>>({});
 
+/**
+ * Per-symbol view of tickDataAtom so subscribers re-render only when their own tick changes.
+ */
+export const tickBySymbolAtomFamily = atomFamily((key: string) =>
+  atom((get) => get(tickDataAtom)[key]),
+);
+
 /** WebSocket connection status */
 export const wsConnectedAtom = atom<boolean>(false);
 
@@ -384,34 +428,35 @@ export const fundsAtom = atom<FundsData | null>(null);
 export const DEFAULT_WATCHLIST_COLUMNS = ['ltp', 'chg', 'msfv', 'momentum', '1w', '1m', '3m', '6m', '1y', 'results', 'alerts'];
 export const DEFAULT_MOVERS_COLUMNS = ['vol'];
 
-export const watchlistColumnsAtom = atomWithStorage<string[]>('terminal.watchlistColumns', DEFAULT_WATCHLIST_COLUMNS);
-export const moversColumnsAtom = atomWithStorage<string[]>('terminal.moversColumns', DEFAULT_MOVERS_COLUMNS);
+export const watchlistColumnsAtom = atomWithStorage<string[]>('terminal.watchlistColumns', DEFAULT_WATCHLIST_COLUMNS, persistentStorage);
+export const moversColumnsAtom = atomWithStorage<string[]>('terminal.moversColumns', DEFAULT_MOVERS_COLUMNS, persistentStorage);
 export const moversColumnOrderAtom = atomWithStorage<string[]>(
   'terminal.moversColumnOrder',
   [...DEFAULT_MOVERS_COLUMN_ORDER],
+  persistentStorage,
 );
 
 /** Currently selected category for top-gainers/top-losers (e.g. "allSec", "NIFTY") */
-export const moversCategoryAtom = atomWithStorage<string>('terminal.moversCategory', 'allSec');
+export const moversCategoryAtom = atomWithStorage<string>('terminal.moversCategory', 'allSec', persistentStorage);
 
 // ─── AI Chat ─────────────────────────────────────────────────────────────────
 
 /** Last model picked in the AI widget. Reused for new chats and after a restart. */
-export const aiChatModelAtom = atomWithStorage<string>('terminal.aiChatModel', '');
+export const aiChatModelAtom = atomWithStorage<string>('terminal.aiChatModel', '', persistentStorage);
 
 /** Last reasoning level picked in the AI widget. `default` omits the parameter. */
-export const aiChatReasoningAtom = atomWithStorage<string>('terminal.aiChatReasoning', 'medium');
+export const aiChatReasoningAtom = atomWithStorage<string>('terminal.aiChatReasoning', 'medium', persistentStorage);
 
 /** Show the AI disclaimer overlays and banner inside the AI widgets. */
-export const showAiDisclaimerAtom = atomWithStorage<boolean>('terminal.showAiDisclaimer', true, undefined, {
+export const showAiDisclaimerAtom = atomWithStorage<boolean>('terminal.showAiDisclaimer', true, persistentStorage, {
   getOnInit: true,
 });
 
 // ─── Local MCP Server ────────────────────────────────────────────────────────
 
 /** Fixed port opt-in for external MCP clients (Claude Code, Codex, Antigravity) */
-export const mcpServerEnabledAtom = atomWithStorage<boolean>('terminal.mcpServerEnabled', false);
-export const mcpServerPortAtom = atomWithStorage<number>('terminal.mcpServerPort', 4747);
+export const mcpServerEnabledAtom = atomWithStorage<boolean>('terminal.mcpServerEnabled', false, persistentStorage);
+export const mcpServerPortAtom = atomWithStorage<number>('terminal.mcpServerPort', 4747, persistentStorage);
 
 /** Open the bring-your-own-AI setup modal (external MCP clients). */
 export const showExternalAiSetupAtom = atom<boolean>(false);
@@ -420,12 +465,12 @@ export const showExternalAiSetupAtom = atom<boolean>(false);
 export const externalAiClientIdAtom = atomWithStorage<ExternalAiClientId>(
   'terminal.externalAiClientId',
   'claude-code'
-);
+, persistentStorage);
 
 // ─── Ticker Bar ──────────────────────────────────────────────────────────────
 
 /** Ticker source preference. Values: 'default' | 'top' | 'watchlist:<id>' */
-export const tickerSourceAtom = atomWithStorage<string>('terminal.tickerSource', 'default');
+export const tickerSourceAtom = atomWithStorage<string>('terminal.tickerSource', 'default', persistentStorage);
 
 // ─── Watchlists ─────────────────────────────────────────────────────────────
 
@@ -438,7 +483,7 @@ export interface Watchlist {
 
 export const watchlistsAtom = atom<Watchlist[]>([]);
 
-export const activeWatchlistIdAtom = atomWithStorage<number>('terminal.activeWatchlistId', 1);
+export const activeWatchlistIdAtom = atomWithStorage<number>('terminal.activeWatchlistId', 1, persistentStorage);
 
 export const showTradingViewImportModalAtom = atom<boolean>(false);
 
@@ -461,16 +506,16 @@ export const aiProvidersModalTabAtom = atom<AiProvidersTabId>('oauth');
 export type SubFilterMap = Partial<Record<string, string[]>>;
 
 /** NotifWidget — selected trigger_type bubbles per tab */
-export const notifSubFiltersAtom = atomWithStorage<SubFilterMap>('notif.subFilters', {});
+export const notifSubFiltersAtom = atomWithStorage<SubFilterMap>('notif.subFilters', {}, persistentStorage);
 
 /** NotifWidget — minimum streak day count for the streaks tab (floor = 5) */
-export const notifStreakMinDaysAtom = atomWithStorage<number>('notif.streakMinDays', 5);
+export const notifStreakMinDaysAtom = atomWithStorage<number>('notif.streakMinDays', 5, persistentStorage);
 
 /** ScanWidget — selected trigger_type bubbles per tab */
-export const scanSubFiltersAtom = atomWithStorage<SubFilterMap>('scan.subFilters', {});
+export const scanSubFiltersAtom = atomWithStorage<SubFilterMap>('scan.subFilters', {}, persistentStorage);
 
 /** ScanWidget — minimum streak day count for the streaks tab (floor = 5) */
-export const scanStreakMinDaysAtom = atomWithStorage<number>('scan.streakMinDays', 5);
+export const scanStreakMinDaysAtom = atomWithStorage<number>('scan.streakMinDays', 5, persistentStorage);
 
 // ─── Notif Symbol Filter ──────────────────────────────────────────────────────
 
@@ -484,7 +529,7 @@ export const notifSymbolFilterAtom = atom<string | null>(null);
 // ─── Global Notification Alert Modal ──────────────────────────────────────────
 
 /** IDs the alert modal has already notified for (persisted, capped at 1000) — global across tabs */
-export const seenNotifIdsAtom = atomWithStorage<number[]>('notif.seenIds', []);
+export const seenNotifIdsAtom = atomWithStorage<number[]>('notif.seenIds', [], persistentStorage);
 
 /** Whether the global notification alert modal is visible */
 export const notifAlertVisibleAtom = atom<boolean>(false);
@@ -513,7 +558,7 @@ export const newsFiltersAtom = atomWithStorage<NewsFilters>('news.filters', {
   sentiment: null,
   threatLevel: null,
   searchQuery: '',
-});
+}, persistentStorage);
 
 // ─── Saved Layouts ────────────────────────────────────────────────────────────
 
@@ -529,6 +574,7 @@ export interface SavedLayout {
 export const savedLayoutsAtom = atomWithStorage<Record<string, SavedLayout>>(
   'terminal.savedLayouts',
   {},
+  persistentStorage,
 );
 
 // ─── Layout Toast & Confirm ──────────────────────────────────────────────────
@@ -566,6 +612,7 @@ export const layoutSyncStatusAtom = atom<LayoutSyncStatus>({
 export const chartIndicatorsAtom = atomWithStorage<{ v: number; items: ActiveIndicator[] }>(
   'terminal.chartIndicators',
   { v: 1, items: [] },
+  persistentStorage,
 );
 
 // ─── Script Lab v1 ─────────────────────────────────────────────────────────
@@ -692,4 +739,5 @@ export function isAlertSummaryValid(
 export const alertSummariesCacheAtom = atomWithStorage<Record<string, CachedAlertSummary>>(
   'terminal.alertSummaries',
   {},
+  persistentStorage,
 );

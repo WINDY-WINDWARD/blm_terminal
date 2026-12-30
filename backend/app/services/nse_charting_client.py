@@ -15,6 +15,7 @@ The async wrapper `fetch_candles_async` is provided for use from FastAPI routes.
 import asyncio
 import base64
 import logging
+import threading
 import time
 from datetime import datetime, timezone
 from typing import Any, Optional
@@ -39,7 +40,7 @@ _DEFAULT_USER_AGENT = (
 )
 
 # Rate-limit: minimum seconds between consecutive requests
-_REQUEST_DELAY_SECONDS = 1.0
+_REQUEST_DELAY_SECONDS = 0.1
 
 # Series suffix fallback order — mirrors NSEClient.SERIES_PREFERENCE
 _SERIES_FALLBACK: list[str] = ["EQ", "BE", "SM", "ST"]
@@ -103,6 +104,7 @@ _scripcode_cache: dict[str, tuple[str, str] | None] = {}
 
 # Timestamp of the last outbound HTTP request (for rate limiting)
 _last_request_time: float = 0.0
+_session = requests.Session()
 
 
 def _rate_limit() -> None:
@@ -128,23 +130,48 @@ def _build_headers(symbol: str) -> dict[str, str]:
 # Scripcode resolution
 # ---------------------------------------------------------------------------
 
-def _lookup_scripcode_for_nse_symbol(nse_symbol: str, symbol: str) -> str | None:
-    """Single attempt: resolve nse_symbol (e.g. 'RELIANCE-EQ') to a scripcode.
+class ChartingUpstreamError(ValueError):
+    """NSE charting API failed (network, timeout, HTTP error, bad payload)."""
 
-    Returns scripcode string on success, None if not found.
-    """
+
+class ScripcodeNotFound(ValueError):
+    """The symbol has no matching scripcode across the probed series."""
+
+
+_SCRIPCODE_TIMEOUT_S = 5.0
+_NEGATIVE_CACHE_TTL_S = 300.0
+_scripcode_negative_until: dict[str, float] = {}
+_scripcode_locks: dict[str, threading.Lock] = {}
+_scripcode_locks_guard = threading.Lock()
+
+
+def _symbol_lock(symbol: str) -> threading.Lock:
+    with _scripcode_locks_guard:
+        lock = _scripcode_locks.get(symbol)
+        if lock is None:
+            lock = threading.Lock()
+            _scripcode_locks[symbol] = lock
+        return lock
+
+
+def _lookup_scripcode_for_nse_symbol(nse_symbol: str, symbol: str) -> str | None:
     url = f"{_BASE_URL}{_SYMBOLS_ENDPOINT}"
     params = {"symbol": nse_symbol, "segment": ""}
     _rate_limit()
     try:
-        resp = requests.get(url, params=params, headers=_build_headers(symbol), timeout=10)
-        resp.raise_for_status()
+        resp = _session.get(url, params=params, headers=_build_headers(symbol), timeout=_SCRIPCODE_TIMEOUT_S)
+        status_code = getattr(resp, "status_code", 200)
+        if status_code >= 500 or status_code == 429:
+            raise ChartingUpstreamError(f"HTTP {status_code} for {nse_symbol}")
+        if status_code >= 400:
+            return None
         data = resp.json()
+    except ChartingUpstreamError:
+        raise
     except Exception as exc:
-        logger.debug("[nse_charting] scripcode HTTP error for %s: %s", nse_symbol, exc)
-        return None
+        raise ChartingUpstreamError(f"scripcode lookup failed for {nse_symbol}: {exc}") from exc
 
-    entries = data.get("data", [])
+    entries = data.get("data", []) if isinstance(data, dict) else []
     if not entries:
         return None
     code = str(entries[0].get("scripcode", ""))
@@ -154,81 +181,72 @@ def _lookup_scripcode_for_nse_symbol(nse_symbol: str, symbol: str) -> str | None
 def get_scripcode(symbol: str, series: str | None = None) -> tuple[str, str]:
     """Return (scripcode, resolved_series) for *symbol*.
 
-    Resolution order:
-      1. If *series* is provided, try ``{symbol}-{series}`` first.
-      2. If symbol already ends with a known series suffix (e.g. BODALCHEM-BE),
-         try the symbol as-is first (don't double-append), then try the base
-         symbol with other standard series.
-      3. If symbol ends with a non-standard suffix (e.g. 5PAISA-RE), strip it
-         and try the base symbol with standard series fallbacks.
-      4. Plain symbol — standard fallback loop through _SERIES_FALLBACK.
-      5. Raise ValueError if nothing resolves.
-
-    Results are cached in-process keyed by symbol. Failed lookups are cached
-    as None to avoid repeating the full series-probe on subsequent calls.
+    Positive hits are cached for the process lifetime. Confirmed not-found
+    results use a short negative TTL. Transport and HTTP failures are never
+    cached. Concurrent callers for one symbol share a single probe.
     """
-    if symbol in _scripcode_cache:
-        cached = _scripcode_cache[symbol]
-        if cached is None:
-            raise ValueError(f"[nse_charting] no scripcode found for {symbol} (cached failure)")
+    cached = _scripcode_cache.get(symbol)
+    if cached is not None:
         return cached
+    neg_until = _scripcode_negative_until.get(symbol)
+    if neg_until is not None:
+        if time.monotonic() < neg_until:
+            raise ScripcodeNotFound(f"[nse_charting] no scripcode found for {symbol} (cached failure)")
+        _scripcode_negative_until.pop(symbol, None)
 
-    # Detect if symbol already embeds a series suffix
-    parts = symbol.rsplit("-", 1)
-    symbol_has_known_series = len(parts) == 2 and parts[1] in _SERIES_FALLBACK
-    symbol_has_other_suffix = len(parts) == 2 and parts[1] not in _SERIES_FALLBACK
+    with _symbol_lock(symbol):
+        cached = _scripcode_cache.get(symbol)
+        if cached is not None:
+            return cached
+        neg_until = _scripcode_negative_until.get(symbol)
+        if neg_until is not None and time.monotonic() < neg_until:
+            raise ScripcodeNotFound(f"[nse_charting] no scripcode found for {symbol} (cached failure)")
 
-    # Build ordered list of candidate (nse_symbol, resolved_series)
-    candidates: list[tuple[str, str]] = []
+        parts = symbol.rsplit("-", 1)
+        symbol_has_known_series = len(parts) == 2 and parts[1] in _SERIES_FALLBACK
+        symbol_has_other_suffix = len(parts) == 2 and parts[1] not in _SERIES_FALLBACK
 
-    # 1. Caller-supplied series hint
-    if series and series not in _SERIES_FALLBACK:
-        candidates.append((f"{symbol}-{series}", series))
-    elif series:
-        for s in [series] + [s for s in _SERIES_FALLBACK if s != series]:
-            candidates.append((f"{symbol}-{s}", s))
+        candidates: list[tuple[str, str]] = []
+        if series and series not in _SERIES_FALLBACK:
+            candidates.append((f"{symbol}-{series}", series))
+        elif series:
+            for s in [series] + [s for s in _SERIES_FALLBACK if s != series]:
+                candidates.append((f"{symbol}-{s}", s))
 
-    if symbol_has_known_series:
-        # 2a. Symbol already has known series suffix (e.g. BODALCHEM-BE)
-        known_s = parts[1]
-        candidates.append((symbol, known_s))
-        # Also try other series on the base symbol
-        base = parts[0]
-        for s in _SERIES_FALLBACK:
-            if s != known_s:
+        if symbol_has_known_series:
+            known_s = parts[1]
+            candidates.append((symbol, known_s))
+            base = parts[0]
+            for s in _SERIES_FALLBACK:
+                if s != known_s:
+                    candidates.append((f"{base}-{s}", s))
+        elif symbol_has_other_suffix:
+            base = parts[0]
+            for s in _SERIES_FALLBACK:
                 candidates.append((f"{base}-{s}", s))
+        else:
+            for s in _SERIES_FALLBACK:
+                candidates.append((f"{symbol}-{s}", s))
 
-    elif symbol_has_other_suffix:
-        # 2b. Non-standard suffix (e.g. 5PAISA-RE) — try base + standard series
-        base = parts[0]
-        for s in _SERIES_FALLBACK:
-            candidates.append((f"{base}-{s}", s))
+        seen: set[tuple[str, str]] = set()
+        deduped: list[tuple[str, str]] = []
+        for c in candidates:
+            if c not in seen:
+                seen.add(c)
+                deduped.append(c)
 
-    else:
-        # 3. Plain symbol — standard fallback loop
-        for s in _SERIES_FALLBACK:
-            candidates.append((f"{symbol}-{s}", s))
+        for nse_symbol, resolved_s in deduped:
+            code = _lookup_scripcode_for_nse_symbol(nse_symbol, symbol)
+            if code:
+                _scripcode_cache[symbol] = (code, resolved_s)
+                _scripcode_negative_until.pop(symbol, None)
+                logger.debug("[nse_charting] scripcode %s -> %s (series=%s)", symbol, code, resolved_s)
+                return code, resolved_s
 
-    # Deduplicate while preserving order
-    seen: set[tuple[str, str]] = set()
-    deduped: list[tuple[str, str]] = []
-    for c in candidates:
-        if c not in seen:
-            seen.add(c)
-            deduped.append(c)
-
-    for nse_symbol, resolved_s in deduped:
-        code = _lookup_scripcode_for_nse_symbol(nse_symbol, symbol)
-        if code:
-            _scripcode_cache[symbol] = (code, resolved_s)
-            logger.debug("[nse_charting] scripcode %s → %s (series=%s)", symbol, code, resolved_s)
-            return code, resolved_s
-
-    # Cache the failure so we don't probe all series again
-    _scripcode_cache[symbol] = None
-    raise ValueError(
-        f"[nse_charting] no scripcode found for {symbol} (tried {[c[0] for c in deduped]})"
-    )
+        _scripcode_negative_until[symbol] = time.monotonic() + _NEGATIVE_CACHE_TTL_S
+        raise ScripcodeNotFound(
+            f"[nse_charting] no scripcode found for {symbol} (tried {[c[0] for c in deduped]})"
+        )
 
 
 # ---------------------------------------------------------------------------
@@ -290,14 +308,14 @@ def fetch_candles(
 
     _rate_limit()
     try:
-        resp = requests.get(url, params=params, headers=_build_headers(symbol), timeout=30)
+        resp = _session.get(url, params=params, headers=_build_headers(symbol), timeout=30)
         resp.raise_for_status()
         payload = resp.json()
     except Exception as exc:
-        raise ValueError(f"[nse_charting] candle fetch failed for {symbol}/{interval}: {exc}") from exc
+        raise ChartingUpstreamError(f"[nse_charting] candle fetch failed for {symbol}/{interval}: {exc}") from exc
 
     if not payload.get("status"):
-        raise ValueError(f"[nse_charting] API returned status=false for {symbol}/{interval}")
+        raise ChartingUpstreamError(f"[nse_charting] API returned status=false for {symbol}/{interval}")
 
     raw_candles: list[dict] = payload.get("data", [])
 

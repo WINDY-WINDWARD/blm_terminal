@@ -36,7 +36,7 @@ from app.services.nse_client import SymbolNotFoundError, nse_client
 logger = logging.getLogger(__name__)
 
 TASK_NAME = "market_caps"
-BATCH_LIMIT = 100
+BATCH_LIMIT = 500
 CURSOR_WRITE_EVERY = 25
 MAX_RUN_SECONDS = 30 * 60
 
@@ -85,6 +85,27 @@ def _flush_cursor(last_symbol: str | None) -> None:
         logger.debug("market_caps_sync: cursor flush failed", exc_info=True)
 
 
+def _flush_batch(last_symbol: str | None, pending: dict[str, float]) -> None:
+    """Commit queued market-cap fills and the resume cursor in one transaction."""
+    if not pending and last_symbol is None:
+        return
+    try:
+        with _SyncSessionLocal() as session:
+            for symbol, mcap in pending.items():
+                session.execute(
+                    update(StockUniverse)
+                    .where(StockUniverse.symbol == symbol)
+                    .values(market_cap_cr=mcap, updated_at=func.now())
+                )
+            if last_symbol is not None:
+                _write_cursor(session, last_symbol)
+            else:
+                session.commit()
+        pending.clear()
+    except Exception as exc:
+        logger.warning("market_caps_sync: batch write failed: %s", exc)
+
+
 def _market_caps_sync(max_symbols: int = BATCH_LIMIT) -> dict[str, int]:
     """Fill missing ``StockUniverse.market_cap_cr`` from NSE tradeInfo.
 
@@ -130,18 +151,22 @@ def _market_caps_sync(max_symbols: int = BATCH_LIMIT) -> dict[str, int]:
     logger.info("market_caps_sync: starting (%d candidates%s)", len(todo),
                 f", cursor {cursor}" if cursor else "")
     last_symbol: str | None = cursor
+    last_flushed: str | None = cursor
     stopped_early = False
     filled_caps: dict[str, float] = {}
+    pending_fills: dict[str, float] = {}
     for i, symbol in enumerate(todo, 1):
         if shutdown.is_set():
             logger.info("market_caps_sync: shutdown requested — exiting")
             stopped_early = True
-            _flush_cursor(last_symbol)
+            _flush_batch(last_symbol, pending_fills)
+            last_flushed = last_symbol
             break
         if time.monotonic() - started >= MAX_RUN_SECONDS:
             logger.info("market_caps_sync: runtime cap reached after %d symbols", i - 1)
             stopped_early = True
-            _flush_cursor(last_symbol)
+            _flush_batch(last_symbol, pending_fills)
+            last_flushed = last_symbol
             break
         total["processed"] += 1
         try:
@@ -157,36 +182,23 @@ def _market_caps_sync(max_symbols: int = BATCH_LIMIT) -> dict[str, int]:
             total["failed"] += 1
             last_symbol = symbol
             continue
-        # Politeness: same 0.5s courtesy delay the universe sync uses —
-        # this path bypasses the shared NSE throttle (raw client.get).
-        time.sleep(0.5)
         if mcap:
-            try:
-                with _SyncSessionLocal() as session:
-                    session.execute(
-                        update(StockUniverse)
-                        .where(StockUniverse.symbol == symbol)
-                        .values(market_cap_cr=mcap, updated_at=func.now())
-                    )
-                    session.commit()
-                total["filled"] += 1
-                filled_caps[symbol] = mcap
-            except Exception as exc:
-                logger.warning("market_caps_sync: DB write failed for %s: %s", symbol, exc)
-                total["failed"] += 1
+            pending_fills[symbol] = mcap
+            total["filled"] += 1
+            filled_caps[symbol] = mcap
         else:
             # NSE had no tradeInfo for this symbol — leave NULL, advance.
             total["skipped"] += 1
         last_symbol = symbol
         if i % CURSOR_WRITE_EVERY == 0 or i == len(todo):
-            try:
-                with _SyncSessionLocal() as session:
-                    _write_cursor(session, last_symbol)
-            except Exception:
-                logger.debug("market_caps_sync: cursor write failed", exc_info=True)
+            _flush_batch(last_symbol, pending_fills)
+            last_flushed = last_symbol
         if i % 25 == 0:
             _report("running", int(100 * i / len(todo)),
                     f"Filled {total['filled']}/{total['processed']} symbols")
+
+    if pending_fills or last_symbol != last_flushed:
+        _flush_batch(last_symbol, pending_fills)
 
     # Reset the cursor only on a genuinely complete pass: a time-cap or
     # shutdown stop must resume where it left off, otherwise large NULL

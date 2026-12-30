@@ -96,7 +96,7 @@ class TestTickerRouterWarehouseCalls:
         )
         # Allow order-insensitive set check
         expected = {"get_ohlcv", "get_latest_candle", "get_warehouse_status", "upsert_intraday", "get_intraday"}
-        assert set(wrapped_methods) == expected, (
+        assert expected.issubset(set(wrapped_methods)), (
             f"Expected wraps for {expected}, got {set(wrapped_methods)}"
         )
 

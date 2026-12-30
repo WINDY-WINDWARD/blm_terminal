@@ -1255,6 +1255,31 @@ async function startApp() {
     ipcMain.on('storage-get-all-sync', (event) => {
       event.returnValue = terminalStorageData;
     });
+    // Preload mirror: localStorage is origin-scoped and the Next.js port changes
+    // every launch. Persist raw values so the next origin restores them.
+    ipcMain.on('storage-sync-many', (_event, entries) => {
+      if (!entries || typeof entries !== 'object') return;
+      let changed = false;
+      for (const [key, value] of Object.entries(entries)) {
+        if (typeof value !== 'string') continue;
+        if (terminalStorageData[key] !== value) {
+          terminalStorageData[key] = value;
+          changed = true;
+        }
+      }
+      if (changed) saveTerminalStorage();
+    });
+    ipcMain.on('storage-remove-many', (_event, keys) => {
+      if (!Array.isArray(keys)) return;
+      let changed = false;
+      for (const key of keys) {
+        if (typeof key === 'string' && key in terminalStorageData) {
+          delete terminalStorageData[key];
+          changed = true;
+        }
+      }
+      if (changed) saveTerminalStorage();
+    });
     // EULA declined: the renderer asks us to close the app. Nothing is
     // recorded, so the next launch prompts again.
     ipcMain.on('eula-decline', () => {
@@ -1286,18 +1311,22 @@ function waitForServer(url, timeoutMs) {
   return new Promise((resolve, reject) => {
     const start = Date.now();
     const http = url.startsWith('https') ? require('https') : require('http');
-    const interval = setInterval(() => {
-      const req = http.get(url, (res) => {
+    const minDelay = 50;
+    const maxDelay = 250;
+    let delay = minDelay;
+    const attempt = () => {
+      http.get(url, (res) => {
         res.resume(); // consume response to release socket
-        clearInterval(interval);
         resolve();
       }).on('error', () => {
         if (Date.now() - start > timeoutMs) {
-          clearInterval(interval);
           reject(new Error(`Server at ${url} did not respond within ${timeoutMs}ms`));
+          return;
         }
+        setTimeout(attempt, delay);
+        delay = Math.min(delay * 2, maxDelay);
       });
-      req.on('error', () => {}); // ignore per-tick errors
-    }, 1000);
+    };
+    attempt();
   });
 }

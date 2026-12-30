@@ -85,6 +85,12 @@ def _ticker_indicator_notification_cycle() -> None:
 
         all_symbols = list({s for wl_symbols in symbols_by_watchlist.values() for s in wl_symbols})
         total_symbols = len(all_symbols)
+        # Reverse index: symbol -> watchlist ids that contain it (O(1) lookup
+        # instead of scanning every watchlist per symbol).
+        watchlists_by_symbol: dict[str, list] = {}
+        for wl_id, wl_symbols in symbols_by_watchlist.items():
+            for s in wl_symbols:
+                watchlists_by_symbol.setdefault(s, []).append(wl_id)
         logger.info("ticker_indicator_notification_cycle: starting for %d symbols in %d watchlists",
                     total_symbols, len(symbols_by_watchlist))
 
@@ -170,9 +176,7 @@ def _ticker_indicator_notification_cycle() -> None:
                 ts = scores_cache.get(symbol)
 
                 # --- build alerts per watchlist that contains this symbol ---
-                for wl_id, wl_symbols in symbols_by_watchlist.items():
-                    if symbol not in wl_symbols:
-                        continue
+                for wl_id in watchlists_by_symbol.get(symbol, ()):
 
                     alerts = _alerts_mod.evaluate_technical_alerts(
                         symbol, latest, prev, cfg,
@@ -240,6 +244,11 @@ def _ticker_intraday_indicator_notification_cycle() -> None:
 
         all_symbols = list({s for wl_symbols in symbols_by_watchlist.values() for s in wl_symbols})
         total_symbols = len(all_symbols)
+        # Reverse index: symbol -> watchlist ids that contain it.
+        watchlists_by_symbol: dict[str, list] = {}
+        for wl_id, wl_symbols in symbols_by_watchlist.items():
+            for s in wl_symbols:
+                watchlists_by_symbol.setdefault(s, []).append(wl_id)
 
         # Bulk-fetch intraday rows + daily RSI once for all symbols
         intraday_bulk = _tw_mod.get_intraday_latest(all_symbols, ["1h", "W", "M"], n=2)
@@ -270,9 +279,7 @@ def _ticker_intraday_indicator_notification_cycle() -> None:
                     continue
 
                 # Build per-watchlist alerts
-                for wl_id, wl_symbols in symbols_by_watchlist.items():
-                    if symbol not in wl_symbols:
-                        continue
+                for wl_id in watchlists_by_symbol.get(symbol, ()):
 
                     alerts: list[tuple[str, str]] = []
 

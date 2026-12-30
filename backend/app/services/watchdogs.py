@@ -117,7 +117,7 @@ def _check_breakouts() -> dict[str, Any]:
         latest = db.execute(select(func.max(BreakoutSnapshot.snapshot_date))).scalar_one_or_none()
         rows = db.execute(select(func.count(BreakoutSnapshot.id))).scalar() or 0
     evidence = {"last_trading_day": str(last_day), "latest_snapshot": str(latest) if latest else None, "snapshot_rows": rows}
-    if latest is None or latest < last_day:
+    if latest != last_day:
         return _result("data.breakouts", "Breakout snapshots", "Data", "critical",
                        f"Breakout snapshots are from {latest}, expected {last_day}.", evidence,
                        "Run the global scan cycle after final candles.")
@@ -127,9 +127,10 @@ def _check_breakouts() -> dict[str, Any]:
 
 def _check_intraday() -> dict[str, Any]:
     from app.models.ticker import TickerIntraday
-    from app.services.ticker_warehouse import get_last_trading_day
+    from app.services.ticker_warehouse import get_intraday_reference_start, get_last_trading_day
 
     last_day = get_last_trading_day()
+    reference_start = get_intraday_reference_start("1h", last_day)
     with _sync_session() as db:
         rows = db.execute(
             select(TickerIntraday.symbol, func.max(TickerIntraday.timestamp))
@@ -137,7 +138,7 @@ def _check_intraday() -> dict[str, Any]:
             .group_by(TickerIntraday.symbol)
         ).all()
     latest_by_sym = {sym: ts for sym, ts in rows}
-    stale = [s for s, ts in latest_by_sym.items() if ts is None or ts.date() < last_day]
+    stale = [s for s, ts in latest_by_sym.items() if ts is None or ts < reference_start]
     fresh = len(latest_by_sym) - len(stale)
     evidence = {"symbols_with_1h": len(latest_by_sym), "fresh_symbols": fresh, "stale_symbols": len(stale), "last_trading_day": str(last_day)}
     if not latest_by_sym or fresh == 0:
@@ -177,8 +178,14 @@ async def _check_screener_trades() -> dict[str, Any]:
         return _result("scraper.screener_trades", "Screener trades", "Scrapers", "ok",
                        "Screener trades page is reachable and parsed.", {"counts": counts})
     except Exception as exc:
-        return _result("scraper.screener_trades", "Screener trades", "Scrapers", "critical",
-                       f"Screener trades unavailable: {str(exc)[:160]}", {"error": str(exc)[:300]},
+        message = str(exc)
+        login_required = any(
+            token in message.lower()
+            for token in ("authenticated", "login", "sign in", "sign-in", "401", "unauthorized")
+        )
+        return _result("scraper.screener_trades", "Screener trades", "Scrapers",
+                       "warning" if login_required else "critical",
+                       f"Screener trades unavailable: {message[:160]}", {"error": message[:300]},
                        "Screener requires a signed-in session. Use NSE deal endpoints as primary.")
 
 

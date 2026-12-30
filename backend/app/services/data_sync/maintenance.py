@@ -300,23 +300,44 @@ def recompute_52w_ranges() -> int:
             return datetime.fromisoformat(value[:19])
         return datetime(value.year, value.month, value.day)
 
+    from sqlalchemy import bindparam
+
     updated = 0
     with _SyncSessionLocal() as db:
         rows = db.execute(sql).all()
-        for symbol, high_52w, low_52w, high_date, low_date in rows:
-            result = db.execute(
-                update(StockUniverse)
-                .where(StockUniverse.symbol == symbol)
-                .values(
-                    high_52w=high_52w,
-                    low_52w=low_52w,
-                    high_52w_date=_as_datetime(high_date),
-                    low_52w_date=_as_datetime(low_date),
-                    high_52w_updated_at=now,
-                )
+        known_symbols = set(
+            db.execute(select(StockUniverse.symbol)).scalars().all()
+        )
+        # ``bindparam`` names are prefixed so they cannot collide with the
+        # column keys on StockUniverse.
+        stmt = (
+            update(StockUniverse)
+            .where(StockUniverse.symbol == bindparam("b_symbol"))
+            .values(
+                high_52w=bindparam("b_high_52w"),
+                low_52w=bindparam("b_low_52w"),
+                high_52w_date=bindparam("b_high_52w_date"),
+                low_52w_date=bindparam("b_low_52w_date"),
+                high_52w_updated_at=bindparam("b_high_52w_updated_at"),
             )
-            updated += int(result.rowcount or 0)
-        db.commit()
+        )
+        params = [
+            {
+                "b_symbol": symbol,
+                "b_high_52w": high_52w,
+                "b_low_52w": low_52w,
+                "b_high_52w_date": _as_datetime(high_date),
+                "b_low_52w_date": _as_datetime(low_date),
+                "b_high_52w_updated_at": now,
+            }
+            for symbol, high_52w, low_52w, high_date, low_date in rows
+            if symbol in known_symbols
+        ]
+        if params:
+            # One executemany round-trip updates every symbol in the window.
+            db.execute(stmt, params)
+            db.commit()
+        updated = len(params)
     logger.info("recompute_52w_ranges: updated %d symbol(s)", updated)
     return updated
 

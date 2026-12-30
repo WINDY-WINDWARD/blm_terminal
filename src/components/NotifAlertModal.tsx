@@ -49,7 +49,7 @@ export function NotifAlertModal() {
       return res.json();
     },
     refetchInterval: POLL_INTERVAL,
-    refetchIntervalInBackground: true,
+    refetchIntervalInBackground: false,
   });
 
   useEffect(() => {

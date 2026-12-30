@@ -805,43 +805,67 @@ async def lifespan(app: FastAPI) -> AsyncGenerator[None, None]:
 
     logger.info("Starting up BLM Analytics backend...")
     await asyncio.to_thread(_run_migrations_sync)
-    await asyncio.to_thread(_ensure_user_columns)
-    await asyncio.to_thread(_ensure_user_layouts_columns)
-    await asyncio.to_thread(_ensure_admin_user)
-    await asyncio.to_thread(_ensure_watchlist_data)
-    await asyncio.to_thread(_ensure_stock_universe)
-    await asyncio.to_thread(_ensure_ai_provider_routes)
-    await asyncio.to_thread(_backfill_entities_double_encoding)
-    await asyncio.to_thread(_migrate_deprecated_gemini_models)
 
-    # Run legacy provider, model, and token migrations (must run after DB migration and route seeding)
-    try:
-        from app.database import AsyncSessionLocal
-        from app.services.legacy_migration import run_all_legacy_migrations
-        from app.services.provider_vault import get_provider_vault
-        async with AsyncSessionLocal() as session:
-            vault = get_provider_vault()
-            await vault.initialize()
-            await run_all_legacy_migrations(vault, session)
-    except Exception as mig_exc:
-        logger.warning("Startup legacy migration warning: %s", mig_exc)
+    # Non-critical repairs and client init run as one background task so the
+    # app starts serving right after the critical migrations complete.
+    async def _run_startup_repairs_bg() -> None:
+        try:
+            await asyncio.to_thread(_ensure_user_columns)
+            await asyncio.to_thread(_ensure_user_layouts_columns)
+            await asyncio.to_thread(_ensure_admin_user)
+            await asyncio.to_thread(_ensure_watchlist_data)
+            await asyncio.to_thread(_ensure_stock_universe)
+            await asyncio.to_thread(_ensure_ai_provider_routes)
+            await asyncio.to_thread(_backfill_entities_double_encoding)
+            await asyncio.to_thread(_migrate_deprecated_gemini_models)
 
-    # One-time high-risk OAuth gate. Runs after legacy migration so re-imported
-    # Gemini (Antigravity) and Claude credentials cannot bypass the disable.
-    try:
-        from app.database import AsyncSessionLocal
-        from app.services.provider_risk_gate import RISK_GATE_VERSION, apply_risk_gate
-        async with AsyncSessionLocal() as session:
-            gated = await apply_risk_gate(session)
-            if gated:
-                logger.warning(
-                    "Applied high-risk OAuth provider gate (version %s)",
-                    RISK_GATE_VERSION,
+            try:
+                from app.services.data_sync.breakout_snapshot import repair_breakout_snapshot_dates
+                await asyncio.to_thread(repair_breakout_snapshot_dates)
+            except Exception as exc:
+                logger.warning("Breakout snapshot date repair warning: %s", exc)
+
+            try:
+                from app.services.ticker_warehouse import cleanup_overlapping_bhavcopy_sources
+                await asyncio.to_thread(cleanup_overlapping_bhavcopy_sources)
+            except Exception as exc:
+                logger.warning("Bhavcopy source cleanup warning: %s", exc)
+
+            # Legacy migrations must run after DB migration and route seeding.
+            try:
+                from app.database import AsyncSessionLocal
+                from app.services.legacy_migration import run_all_legacy_migrations
+                from app.services.provider_vault import get_provider_vault
+                async with AsyncSessionLocal() as session:
+                    vault = get_provider_vault()
+                    await vault.initialize()
+                    await run_all_legacy_migrations(vault, session)
+            except Exception as mig_exc:
+                logger.warning("Startup legacy migration warning: %s", mig_exc)
+
+            # One-time high-risk OAuth gate. Runs after legacy migration so
+            # re-imported credentials cannot bypass the disable.
+            try:
+                from app.database import AsyncSessionLocal
+                from app.services.provider_risk_gate import RISK_GATE_VERSION, apply_risk_gate
+                async with AsyncSessionLocal() as session:
+                    gated = await apply_risk_gate(session)
+                    if gated:
+                        logger.warning(
+                            "Applied high-risk OAuth provider gate (version %s)",
+                            RISK_GATE_VERSION,
+                        )
+            except Exception:
+                logger.exception(
+                    "Startup provider risk gate failed; the gate retries on the next startup"
                 )
-    except Exception:
-        logger.exception(
-            "Startup provider risk gate failed; the gate retries on the next startup"
-        )
+
+            await screener_client.init()
+            await news_fetcher.init()
+        except Exception:
+            logger.exception("Startup repairs: background task failed")
+
+    asyncio.create_task(_run_startup_repairs_bg(), name="startup-repairs")
 
     # Start the priority write queue writer thread (serialises non-critical writes)
     from app.services.write_queue import start_writer
@@ -861,9 +885,6 @@ async def lifespan(app: FastAPI) -> AsyncGenerator[None, None]:
 
     logger.info("Database schema up to date")
     cleanup_task = await start_cache_cleanup()
-
-    await screener_client.init()
-    await news_fetcher.init()
 
     # iinvest: lazy init in background — do NOT block FastAPI lifespan!
     async def _init_iinvest_bg():
@@ -1140,8 +1161,8 @@ app.include_router(tradingview_router.router, prefix="/api")
 app.include_router(system_config_router, prefix="/api")
 # First-boot flag: token-gated only (must work pre-login on fresh machines).
 app.include_router(first_boot_router, prefix="/api")
-app.include_router(stockuniverse_router, prefix="/api")
 app.include_router(stockuniverse_errors_router, prefix="/api")
+app.include_router(stockuniverse_router, prefix="/api")
 app.include_router(watchlist_router, prefix="/api")
 app.include_router(layout_router, prefix="/api")
 app.include_router(widget_tours_router, prefix="/api")

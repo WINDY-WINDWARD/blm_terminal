@@ -218,6 +218,9 @@ export function ChartWidget({ panelId, symbolOverride }: ChartWidgetProps) {
   const fitKeyRef = useRef('');
   // Tracks whether a brewing bar is currently painted (for stale-drop).
   const brewActiveRef = useRef(false);
+  // Last inputs the brew effect painted. A tick with the same price must not
+  // re-run the brew/update path.
+  const brewKeyRef = useRef<{ bars: BrewInput[] | null; ltp: number | null; key: string } | null>(null);
   // --- Scroll-back history (memory-only, never persisted) ---
   // Extra older bars merged under the query windows below. Cleared on
   // symbol/interval switch; the shared historyCache adds a 2h TTL.
@@ -684,12 +687,19 @@ export function ChartWidget({ panelId, symbolOverride }: ChartWidgetProps) {
     const main = seriesRef.current;
     if (!main) return;
     const server = isDaily ? dailyServerBars : intradayServerBars;
+    const t = tick;
+    const liveLtp = tickLive && t != null && Number.isFinite(t.ltp) && t.ltp > 0 ? t.ltp : null;
+    const key = `${symbol}|${interval}|${isDaily ? 'D' : 'I'}`;
+    const prev = brewKeyRef.current;
+    if (prev && prev.bars === server && prev.ltp === liveLtp && prev.key === key) {
+      return;
+    }
+    brewKeyRef.current = { bars: server, ltp: liveLtp, key };
     if (!server?.length) {
       brewActiveRef.current = false;
       return;
     }
-    const t = tick;
-    if (!tickLive || t == null || !Number.isFinite(t.ltp) || t.ltp <= 0) {
+    if (liveLtp == null) {
       if (brewActiveRef.current) {
         main.setData(toChartBars(server));
         brewActiveRef.current = false;
@@ -698,8 +708,8 @@ export function ChartWidget({ panelId, symbolOverride }: ChartWidgetProps) {
     }
     const now = Date.now();
     const brewed = isDaily
-      ? brewDaily(server, t.ltp, now)
-      : brewIntraday(server, t.ltp, now, interval);
+      ? brewDaily(server, liveLtp, now)
+      : brewIntraday(server, liveLtp, now, interval);
     const last = brewed[brewed.length - 1];
     if (
       !last ||
@@ -736,21 +746,12 @@ export function ChartWidget({ panelId, symbolOverride }: ChartWidgetProps) {
     isDaily,
   ]);
 
-  // ---------- Indicators + LIVE price line (one combined overlay effect) ----------
+  // ---------- Indicator overlay series (bars/poll driven, never per tick) ----------
   useEffect(() => {
     const chart = chartRef.current;
-    const main = seriesRef.current;
-    if (!chart || !main) return;
+    if (!chart) return;
 
-    // Teardown previous overlays: LIVE line, indicator series, extra panes.
-    if (liveLineRef.current) {
-      try {
-        main.removePriceLine(liveLineRef.current);
-      } catch {
-        /* already removed with a prior teardown */
-      }
-      liveLineRef.current = null;
-    }
+    // Teardown previous overlays: indicator series, extra panes.
     for (const s of indicatorSeriesRef.current) {
       try {
         chart.removeSeries(s);
@@ -798,18 +799,6 @@ export function ChartWidget({ panelId, symbolOverride }: ChartWidgetProps) {
         : [],
     );
     if (bars.length === 0) return;
-
-    // LIVE line on all intervals — dashed amber, history untouched.
-    if (tickFresh && tick && Number.isFinite(tick.ltp)) {
-      liveLineRef.current = main.createPriceLine({
-        price: tick.ltp,
-        color: '#FFB900',
-        lineWidth: 1,
-        lineStyle: LineStyle.Dashed,
-        axisLabelVisible: true,
-        title: 'LIVE',
-      });
-    }
 
     const times = bars.map((b) => b.time);
     const closes = bars.map((b) => b.close);
@@ -973,11 +962,28 @@ export function ChartWidget({ panelId, symbolOverride }: ChartWidgetProps) {
       }
     }
 
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [dailyServerBars, intradayServerBars, symbol, interval, indicators]);
+
+  // ---------- LIVE price line (tick-driven, cheap: one line, no series rebuild) ----------
+  useEffect(() => {
+    const main = seriesRef.current;
+    if (!main) return;
+    const server = isDaily ? dailyServerBars : intradayServerBars;
+    if (server?.length && tickFresh && tick && Number.isFinite(tick.ltp)) {
+      liveLineRef.current = main.createPriceLine({
+        price: tick.ltp,
+        color: '#FFB900',
+        lineWidth: 1,
+        lineStyle: LineStyle.Dashed,
+        axisLabelVisible: true,
+        title: 'LIVE',
+      });
+    }
     return () => {
-      // Cleanup runs at the top of the next invocation; this guards unmount.
-      if (liveLineRef.current && seriesRef.current) {
+      if (liveLineRef.current) {
         try {
-          seriesRef.current.removePriceLine(liveLineRef.current);
+          main.removePriceLine(liveLineRef.current);
         } catch {
           /* already removed */
         }
@@ -985,7 +991,7 @@ export function ChartWidget({ panelId, symbolOverride }: ChartWidgetProps) {
       }
     };
     // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [dailyServerBars, intradayServerBars, symbol, interval, indicators, tick?.ltp, tick?.updatedAt]);
+  }, [tick?.ltp, tick?.updatedAt, tickFresh, dailyServerBars, intradayServerBars, symbol, interval, isDaily]);
 
   // ---------- Script Lab v1 ----------
   // Declared AFTER the main overlay effect: same-component hook order

@@ -47,14 +47,68 @@ export function useAiSessionPersistence(defaultModel: string): UseAiSessionPersi
 
   const hasSentRef = useRef(_persistedHasSent);
 
-  // Sync back to module-level cache
-  useEffect(() => {
-    _persistedMap.clear();
-    for (const [k, v] of sessionMap) {
-      const { abortController: _, ...rest } = v;
-      _persistedMap.set(k, rest as SessionState);
+  // Sync back to module-level cache. Only changed sessions are staged, and the
+  // write is debounced so streaming updates do not rewrite the whole map.
+  const prevMapRef = useRef<Map<number | null, SessionState> | null>(null);
+  const pendingRef = useRef<Map<number | null, SessionState | null>>(new Map());
+  const persistTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
+
+  const flushPersist = useCallback(() => {
+    if (persistTimerRef.current !== null) {
+      clearTimeout(persistTimerRef.current);
+      persistTimerRef.current = null;
     }
-  }, [sessionMap]);
+    const pending = pendingRef.current;
+    if (pending.size === 0) return;
+    for (const [key, value] of pending) {
+      if (value === null) {
+        _persistedMap.delete(key);
+      } else {
+        const { abortController: _, ...rest } = value;
+        _persistedMap.set(key, rest as SessionState);
+      }
+    }
+    pending.clear();
+  }, []);
+
+  useEffect(() => {
+    const prev = prevMapRef.current;
+    prevMapRef.current = sessionMap;
+
+    let changed = prev === null || prev.size !== sessionMap.size;
+    if (!changed && prev) {
+      for (const [key, value] of sessionMap) {
+        if (prev.get(key) !== value) {
+          changed = true;
+          break;
+        }
+      }
+    }
+    if (!changed) return;
+
+    const pending = pendingRef.current;
+    if (prev) {
+      for (const key of prev.keys()) {
+        if (!sessionMap.has(key)) pending.set(key, null);
+      }
+    }
+    for (const [key, value] of sessionMap) {
+      if (!prev || prev.get(key) !== value) pending.set(key, value);
+    }
+
+    if (persistTimerRef.current === null) {
+      persistTimerRef.current = setTimeout(() => {
+        persistTimerRef.current = null;
+        flushPersist();
+      }, 250);
+    }
+  }, [sessionMap, flushPersist]);
+
+  useEffect(() => {
+    return () => {
+      flushPersist();
+    };
+  }, [flushPersist]);
 
   useEffect(() => {
     _persistedActiveKey = activeKey;

@@ -96,9 +96,13 @@ async def _watchlist_deals_sync_async() -> None:
         return
 
     logger.info("watchlist_deals_sync: checking %d symbols", len(symbols))
-    for sym in symbols:
-        await _warm_symbol_deals_async(sym)
-        await asyncio.sleep(1.0)
+    semaphore = asyncio.Semaphore(5)
+
+    async def _warm_bounded(sym: str) -> None:
+        async with semaphore:
+            await _warm_symbol_deals_async(sym)
+
+    await asyncio.gather(*(_warm_bounded(sym) for sym in symbols))
 
 
 def _watchlist_deals_sync() -> None:

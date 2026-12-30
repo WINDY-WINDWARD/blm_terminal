@@ -94,20 +94,42 @@ async def _refresh_market_data_local_async() -> None:
     from app.database import AsyncSessionLocal
 
     async with AsyncSessionLocal() as session:
-        # Load universe
-        rows = (await session.execute(select(StockUniverse))).scalars().all()
+        # Load universe (only the columns this sync reads)
+        rows = (
+            await session.execute(
+                select(
+                    StockUniverse.symbol,
+                    StockUniverse.company_name,
+                    StockUniverse.series,
+                    StockUniverse.industry,
+                    StockUniverse.industry_info,
+                    StockUniverse.market_cap_cr,
+                    StockUniverse.symbol_pe,
+                    StockUniverse.mc_url,
+                )
+            )
+        ).all()
         if not rows:
             logger.warning("market_local_sync: stock_universe empty — skipping")
             return
 
         now = datetime.now(timezone.utc).replace(tzinfo=None)
         symbols = [r.symbol for r in rows]
+        universe_symbols = select(StockUniverse.symbol)
 
-        # Per-stock metrics: screener snapshot (price / mcap / pe)
+        # Per-stock metrics: screener snapshot (price / mcap / pe).
+        # Only the columns read below and only universe symbols.
         snap_rows = (
-            await session.execute(select(TickerScreenerSnapshot))
-        ).scalars().all()
-        snap_by_symbol: dict[str, TickerScreenerSnapshot] = {s.symbol: s for s in snap_rows}
+            await session.execute(
+                select(
+                    TickerScreenerSnapshot.symbol,
+                    TickerScreenerSnapshot.last_close,
+                    TickerScreenerSnapshot.market_cap,
+                    TickerScreenerSnapshot.pe,
+                ).where(TickerScreenerSnapshot.symbol.in_(universe_symbols))
+            )
+        ).all()
+        snap_by_symbol: dict[str, Any] = {s.symbol: s for s in snap_rows}
 
         # Per-stock % change: precomputed 1d returns (percent units)
         score_rows = (
@@ -118,7 +140,7 @@ async def _refresh_market_data_local_async() -> None:
                     TickerScore.return_1w,
                     TickerScore.return_1m,
                     TickerScore.return_6m,
-                )
+                ).where(TickerScore.symbol.in_(universe_symbols))
             )
         ).all()
         change_by_symbol: dict[str, float] = {
@@ -149,6 +171,8 @@ async def _refresh_market_data_local_async() -> None:
                         MarketCategoryStock.market_cap,
                         MarketCategoryStock.net_profit,
                         MarketCategoryStock.net_profit_yoy,
+                    ).where(
+                        MarketCategoryStock.symbol.in_(universe_symbols)
                     )
                 )
             ).all():
@@ -193,8 +217,8 @@ async def _refresh_market_data_local_async() -> None:
                 logger.debug("market_local_sync: daily-close fallback failed", exc_info=True)
 
         # Group
-        industry_groups: dict[str, list[StockUniverse]] = defaultdict(list)
-        sector_groups: dict[str, list[StockUniverse]] = defaultdict(list)
+        industry_groups: dict[str, list[Any]] = defaultdict(list)
+        sector_groups: dict[str, list[Any]] = defaultdict(list)
 
         for r in rows:
             ind = (r.industry or "Unknown").strip()
@@ -231,7 +255,7 @@ async def _refresh_market_data_local_async() -> None:
                 return stored.get("net_profit_yoy")
             return None
 
-        def _aggregate(members: list[StockUniverse]) -> dict[str, Any]:
+        def _aggregate(members: list[Any]) -> dict[str, Any]:
             advance = 0
             decline = 0
             mcap_total = 0.0

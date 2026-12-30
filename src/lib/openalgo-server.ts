@@ -107,6 +107,7 @@ export interface PlaceOrderResponse {
 let cachedOpenAlgoUrl: string | null = null;
 let cachedOpenAlgoApiKey: string | null = null;
 let lastConfigFetchTime = 0;
+let configFetchInFlight: Promise<void> | null = null;
 
 async function resolveOpenAlgoCredentials(): Promise<{ url: string; apiKey: string }> {
   const envUrl = process.env.OPENALGO_URL;
@@ -116,25 +117,32 @@ async function resolveOpenAlgoCredentials(): Promise<{ url: string; apiKey: stri
     return { url: envUrl, apiKey: envKey };
   }
 
-  // Refresh cache every 5 seconds if not in environment
+  // Refresh cache every 5 seconds if not in environment; share one in-flight fetch.
   const now = Date.now();
   if (!cachedOpenAlgoUrl || !cachedOpenAlgoApiKey || now - lastConfigFetchTime > 5000) {
-    try {
-      const res = await fetch(`${getPythonBackendUrl()}/api/system-config/openalgo-credentials`, {
-        headers: getServerInternalHeaders({ accept: 'application/json' }),
-        signal: AbortSignal.timeout(2000),
-      });
-      if (res.ok) {
-        const data = await res.json() as Record<string, unknown>;
-        const fetchedUrl = typeof data.url === 'string' ? data.url : (typeof data['openalgo.url'] === 'string' ? data['openalgo.url'] : null);
-        const fetchedKey = typeof data.api_key === 'string' ? data.api_key : (typeof data['openalgo.api_key'] === 'string' ? data['openalgo.api_key'] : null);
-        if (fetchedUrl) cachedOpenAlgoUrl = fetchedUrl;
-        if (fetchedKey) cachedOpenAlgoApiKey = fetchedKey;
-        lastConfigFetchTime = now;
-      }
-    } catch {
-      // Ignore backend fetch error, fallback to env or cache
+    if (!configFetchInFlight) {
+      configFetchInFlight = (async () => {
+        try {
+          const res = await fetch(`${getPythonBackendUrl()}/api/system-config/openalgo-credentials`, {
+            headers: getServerInternalHeaders({ accept: 'application/json' }),
+            signal: AbortSignal.timeout(2000),
+          });
+          if (res.ok) {
+            const data = await res.json() as Record<string, unknown>;
+            const fetchedUrl = typeof data.url === 'string' ? data.url : (typeof data['openalgo.url'] === 'string' ? data['openalgo.url'] : null);
+            const fetchedKey = typeof data.api_key === 'string' ? data.api_key : (typeof data['openalgo.api_key'] === 'string' ? data['openalgo.api_key'] : null);
+            if (fetchedUrl) cachedOpenAlgoUrl = fetchedUrl;
+            if (fetchedKey) cachedOpenAlgoApiKey = fetchedKey;
+            lastConfigFetchTime = Date.now();
+          }
+        } catch {
+          // Ignore backend fetch error, fallback to env or cache
+        } finally {
+          configFetchInFlight = null;
+        }
+      })();
     }
+    await configFetchInFlight;
   }
 
   const finalUrl = envUrl || cachedOpenAlgoUrl;

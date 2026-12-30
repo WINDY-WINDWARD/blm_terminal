@@ -48,7 +48,7 @@ def captured_params(monkeypatch):
             }
         )
 
-    monkeypatch.setattr("app.services.nse_charting_client.requests.get", fake_get)
+    monkeypatch.setattr("app.services.nse_charting_client._session.get", fake_get)
     monkeypatch.setattr(
         "app.services.nse_charting_client.get_scripcode",
         lambda s, series=None: ("2885", "EQ"),
@@ -115,7 +115,7 @@ def test_empty_payload_returns_empty_and_warns(monkeypatch, caplog):
     def fake_get(url, params=None, headers=None, timeout=None):
         return _FakeResponse({"status": True, "data": []})
 
-    monkeypatch.setattr("app.services.nse_charting_client.requests.get", fake_get)
+    monkeypatch.setattr("app.services.nse_charting_client._session.get", fake_get)
     monkeypatch.setattr(
         "app.services.nse_charting_client.get_scripcode",
         lambda s, series=None: ("2885", "EQ"),

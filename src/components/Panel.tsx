@@ -14,27 +14,33 @@ import {
   activePanelsAtom,
   chartSymbolOverridesAtom,
 } from '@/store/terminalStore';
-import { MoversWidget } from './widgets/MoversWidget';
-import { PosWidget } from './widgets/PosWidget';
-import { OrderWidget } from './widgets/OrderWidget';
-import { CompanyWidget } from './widgets/CompanyWidget';
-import { ChartWidget } from './widgets/ChartWidget';
-import { WatchWidget } from './widgets/WatchWidget';
-import { LargedealsWidget } from './widgets/LargedealsWidget';
-import { BreakoutsWidget } from './widgets/BreakoutsWidget';
-import { NewsWidget } from './widgets/NewsWidget';
-import { AnalysisWidget } from './widgets/AnalysisWidget';
-import { NotifWidget } from './widgets/NotifWidget';
-import { ScanWidget } from './widgets/ScanWidget';
-import { ScreenerWidget } from './widgets/ScreenerWidget';
-import { AnnouncementsWidget } from './widgets/AnnouncementsWidget';
+import dynamic from 'next/dynamic';
 import { WidgetTourOverlay } from './widgetTour/WidgetTourOverlay';
-import { DocsWidget } from './widgets/DocsWidget';
-import { AiWidget } from './widgets/AiWidget';
-import { PortfolioWidget } from './widgets/PortfolioWidget';
-import { AdminWidget } from './widgets/AdminWidget';
-import { AiPicksWidget } from './widgets/AiPicksWidget';
 import { ErrorBoundary } from './ErrorBoundary';
+
+const widgetLoading = () => (
+  <div className="h-full w-full flex items-center justify-center text-terminal-amber/30 font-mono text-[10px]">
+    LOADING...
+  </div>
+);
+const MoversWidget = dynamic(() => import('./widgets/MoversWidget').then((m) => m.MoversWidget), { ssr: false, loading: widgetLoading });
+const PosWidget = dynamic(() => import('./widgets/PosWidget').then((m) => m.PosWidget), { ssr: false, loading: widgetLoading });
+const OrderWidget = dynamic(() => import('./widgets/OrderWidget').then((m) => m.OrderWidget), { ssr: false, loading: widgetLoading });
+const CompanyWidget = dynamic(() => import('./widgets/CompanyWidget').then((m) => m.CompanyWidget), { ssr: false, loading: widgetLoading });
+const ChartWidget = dynamic(() => import('./widgets/ChartWidget').then((m) => m.ChartWidget), { ssr: false, loading: widgetLoading });
+const WatchWidget = dynamic(() => import('./widgets/WatchWidget').then((m) => m.WatchWidget), { ssr: false, loading: widgetLoading });
+const LargedealsWidget = dynamic(() => import('./widgets/LargedealsWidget').then((m) => m.LargedealsWidget), { ssr: false, loading: widgetLoading });
+const BreakoutsWidget = dynamic(() => import('./widgets/BreakoutsWidget').then((m) => m.BreakoutsWidget), { ssr: false, loading: widgetLoading });
+const NewsWidget = dynamic(() => import('./widgets/NewsWidget').then((m) => m.NewsWidget), { ssr: false, loading: widgetLoading });
+const AnalysisWidget = dynamic(() => import('./widgets/AnalysisWidget').then((m) => m.AnalysisWidget), { ssr: false, loading: widgetLoading });
+const NotifWidget = dynamic(() => import('./widgets/NotifWidget').then((m) => m.NotifWidget), { ssr: false, loading: widgetLoading });
+const ScreenerWidget = dynamic(() => import('./widgets/ScreenerWidget').then((m) => m.ScreenerWidget), { ssr: false, loading: widgetLoading });
+const AnnouncementsWidget = dynamic(() => import('./widgets/AnnouncementsWidget').then((m) => m.AnnouncementsWidget), { ssr: false, loading: widgetLoading });
+const DocsWidget = dynamic(() => import('./widgets/DocsWidget').then((m) => m.DocsWidget), { ssr: false, loading: widgetLoading });
+const AiWidget = dynamic(() => import('./widgets/AiWidget').then((m) => m.AiWidget), { ssr: false, loading: widgetLoading });
+const PortfolioWidget = dynamic(() => import('./widgets/PortfolioWidget').then((m) => m.PortfolioWidget), { ssr: false, loading: widgetLoading });
+const AdminWidget = dynamic(() => import('./widgets/AdminWidget').then((m) => m.AdminWidget), { ssr: false, loading: widgetLoading });
+const AiPicksWidget = dynamic(() => import('./widgets/AiPicksWidget').then((m) => m.AiPicksWidget), { ssr: false, loading: widgetLoading });
 
 interface PanelProps {
   id: string;

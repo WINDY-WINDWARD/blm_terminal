@@ -376,7 +376,7 @@ function EntityChips({
   );
 }
 
-function ArticleRow({
+const ArticleRow = React.memo(function ArticleRow({
   article,
   showSentiment = true,
   isLive = false,
@@ -495,7 +495,7 @@ function ArticleRow({
       )}
     </a>
   );
-}
+});
 
 function matchesFilters(
   article: NewsArticle,
@@ -982,7 +982,7 @@ export function NewsWidget() {
                 <div className="space-y-2.5 pr-1 font-sans">
                   {wireArticles.map((article, idx) => (
                     <ArticleRow
-                      key={`${article.url}_${idx}`}
+                      key={article.url || `${article.title}_${idx}`}
                       article={article}
                       isLive={liveUrlSet.has(article.url)}
                       onTickerClick={handleTickerClick}

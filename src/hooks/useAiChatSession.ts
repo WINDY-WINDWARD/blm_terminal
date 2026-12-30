@@ -255,6 +255,51 @@ export function useAiChatSession({
         });
       };
 
+      const assistantMessage = (): ChatMessage => ({
+        role: 'assistant',
+        content: assistantContent,
+        toolCalls: assistantToolCalls.length ? [...assistantToolCalls] : undefined,
+        ...(assistantCard ? { card: assistantCard } : {}),
+        ...(assistantWorkflowCard ? { workflowCard: assistantWorkflowCard } : {}),
+        ...(assistantPromptCard ? { promptCard: assistantPromptCard } : {}),
+      });
+
+      // Throttle token writes to at most one React state update per animation frame.
+      let flushHandle: number | ReturnType<typeof setTimeout> | null = null;
+      let flushUsesFrame = false;
+
+      const cancelScheduledFlush = () => {
+        if (flushHandle === null) return;
+        if (flushUsesFrame && typeof cancelAnimationFrame === 'function') {
+          cancelAnimationFrame(flushHandle as number);
+        } else {
+          clearTimeout(flushHandle as ReturnType<typeof setTimeout>);
+        }
+        flushHandle = null;
+      };
+
+      const flushAssistantNow = () => {
+        cancelScheduledFlush();
+        writeStreamState({ messages: [...historyWithUser, assistantMessage()] });
+      };
+
+      const scheduleAssistantFlush = () => {
+        if (flushHandle !== null) return;
+        if (typeof requestAnimationFrame === 'function') {
+          flushUsesFrame = true;
+          flushHandle = requestAnimationFrame(() => {
+            flushHandle = null;
+            writeStreamState({ messages: [...historyWithUser, assistantMessage()] });
+          });
+        } else {
+          flushUsesFrame = false;
+          flushHandle = setTimeout(() => {
+            flushHandle = null;
+            writeStreamState({ messages: [...historyWithUser, assistantMessage()] });
+          }, 50);
+        }
+      };
+
       let firstByteGuard: ReturnType<typeof setTimeout> | null = null;
       try {
         const res = await fetch('/api/py/ai/chat', {
@@ -349,34 +394,10 @@ export function useAiChatSession({
               }
             } else if (event.type === 'token') {
               assistantContent += event.text;
-              writeStreamState({
-                messages: [
-                  ...historyWithUser,
-                  {
-                    role: 'assistant',
-                    content: assistantContent,
-                    toolCalls: assistantToolCalls.length ? [...assistantToolCalls] : undefined,
-                    ...(assistantCard ? { card: assistantCard } : {}),
-                    ...(assistantWorkflowCard ? { workflowCard: assistantWorkflowCard } : {}),
-                    ...(assistantPromptCard ? { promptCard: assistantPromptCard } : {}),
-                  },
-                ],
-              });
+              scheduleAssistantFlush();
             } else if (event.type === 'tool_call') {
               assistantToolCalls = [...assistantToolCalls, event.name];
-              writeStreamState({
-                messages: [
-                  ...historyWithUser,
-                  {
-                    role: 'assistant',
-                    content: assistantContent,
-                    toolCalls: [...assistantToolCalls],
-                    ...(assistantCard ? { card: assistantCard } : {}),
-                    ...(assistantWorkflowCard ? { workflowCard: assistantWorkflowCard } : {}),
-                    ...(assistantPromptCard ? { promptCard: assistantPromptCard } : {}),
-                  },
-                ],
-              });
+              flushAssistantNow();
             } else if (event.type === 'script_card') {
               const card: ScriptCard = {
                 action: event.action,
@@ -386,54 +407,17 @@ export function useAiChatSession({
               };
               assistantCard = card;
               stashCard(liveKey, { ...card, ts: Date.now() });
-              writeStreamState({
-                messages: [
-                  ...historyWithUser,
-                  {
-                    role: 'assistant',
-                    content: assistantContent,
-                    toolCalls: assistantToolCalls.length ? [...assistantToolCalls] : undefined,
-                    card,
-                    ...(assistantWorkflowCard ? { workflowCard: assistantWorkflowCard } : {}),
-                    ...(assistantPromptCard ? { promptCard: assistantPromptCard } : {}),
-                  },
-                ],
-              });
+              flushAssistantNow();
             } else if (event.type === 'workflow_card') {
-              const card: WorkflowCardPayload = { ...event };
-              assistantWorkflowCard = card;
-              writeStreamState({
-                messages: [
-                  ...historyWithUser,
-                  {
-                    role: 'assistant',
-                    content: assistantContent,
-                    toolCalls: assistantToolCalls.length ? [...assistantToolCalls] : undefined,
-                    ...(assistantCard ? { card: assistantCard } : {}),
-                    workflowCard: card,
-                    ...(assistantPromptCard ? { promptCard: assistantPromptCard } : {}),
-                  },
-                ],
-              });
+              assistantWorkflowCard = { ...event };
+              flushAssistantNow();
             } else if (event.type === 'prompt_card') {
-              const card: PromptCardPayload = { ...event };
-              assistantPromptCard = card;
-              writeStreamState({
-                messages: [
-                  ...historyWithUser,
-                  {
-                    role: 'assistant',
-                    content: assistantContent,
-                    toolCalls: assistantToolCalls.length ? [...assistantToolCalls] : undefined,
-                    ...(assistantCard ? { card: assistantCard } : {}),
-                    ...(assistantWorkflowCard ? { workflowCard: assistantWorkflowCard } : {}),
-                    promptCard: card,
-                  },
-                ],
-              });
+              assistantPromptCard = { ...event };
+              flushAssistantNow();
             } else if (event.type === 'error') {
               const clean = sanitizeAiErrorMessage(event.message);
               assistantContent += assistantContent ? `\n\n⚠ ${clean}` : `⚠ ${clean}`;
+              cancelScheduledFlush();
               writeStreamState({
                 messages: [
                   ...historyWithUser,
@@ -444,6 +428,7 @@ export function useAiChatSession({
               });
             } else if (event.type === 'done') {
               streamDone = true;
+              if (flushHandle !== null) flushAssistantNow();
               writeStreamState({ isStreaming: false, toolsDone: true, abortController: null });
               void refetchSessions();
               break;
@@ -452,6 +437,7 @@ export function useAiChatSession({
         }
       } catch (err: unknown) {
         if (firstByteGuard) clearTimeout(firstByteGuard);
+        if (flushHandle !== null) flushAssistantNow();
         if ((err as Error)?.name === 'AbortError') {
           const reason = (err as Error)?.message ?? '';
           if (reason.includes('First-byte timeout')) {
@@ -479,6 +465,7 @@ export function useAiChatSession({
         });
       } finally {
         if (firstByteGuard) clearTimeout(firstByteGuard);
+        if (flushHandle !== null) flushAssistantNow();
         clearInterval(elapsedTimer);
         setStreamRouteLabel(null);
         ongoingAbortsRef.current.delete(abort);

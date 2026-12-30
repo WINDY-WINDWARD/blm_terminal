@@ -22,7 +22,7 @@ from datetime import date, datetime, timedelta, timezone
 from time import sleep
 from zoneinfo import ZoneInfo
 
-from sqlalchemy import select
+from sqlalchemy import select, text
 
 
 logger = logging.getLogger(__name__)
@@ -78,15 +78,14 @@ def _ticker_daily_update_sync() -> None:
         microsecond=0,
     )
 
-    if now_ist < market_start:
-        logger.info(f"ticker_daily_update_sync: pre-market ({now_ist.strftime('%H:%M:%S %Z')}), skipping")
-        return
+    # Pre-market is allowed: the previous session is already final, so this
+    # reconciles incomplete bhavcopy coverage before the next open.
 
-    if now_ist <= market_end:
+    if market_start <= now_ist <= market_end:
         logger.info(f"ticker_daily_update_sync: market hours ({now_ist.strftime('%H:%M:%S %Z')}), waiting for post-market")
         return
 
-    if now_ist < now_ist.replace(hour=15, minute=35, second=0, microsecond=0):
+    if market_end < now_ist < now_ist.replace(hour=15, minute=35, second=0, microsecond=0):
         logger.info("ticker_daily_update_sync: waiting for final EOD cutoff (15:35 IST)")
         return
 
@@ -109,18 +108,30 @@ def _ticker_daily_update_sync() -> None:
         # symbol and still hold wrong open/close/volume. Require 2000 rows
         # written by the official bhavcopy source instead.
         with _SyncSessionLocal() as db:
+            from app.models.stockuniverse import StockUniverse
             row_count = db.query(func.count(TickerDaily.symbol)).filter(TickerDaily.date == target_date).scalar() or 0
+            universe_count = db.query(func.count(StockUniverse.symbol)).scalar() or 0
             official_count = db.query(func.count(TickerDaily.symbol)).filter(
                 TickerDaily.date == target_date,
                 TickerDaily.source == "bhavcopy",
             ).scalar() or 0
+            charting_count = db.execute(
+                text(
+                    "SELECT COUNT(*) FROM ticker_daily c "
+                    "WHERE c.date = :d AND c.source = 'nse_charting' "
+                    "AND EXISTS (SELECT 1 FROM ticker_daily b "
+                    "WHERE b.date = c.date AND b.symbol = c.symbol "
+                    "AND b.series = c.series AND b.source = 'bhavcopy')"
+                ),
+                {"d": target_date},
+            ).scalar() or 0
 
-        is_today = target_date == now_ist.date()
-        if is_today and official_count >= BHAVCOPY_MIN_ROWS:
+        # A date is complete only when the official bhavcopy covers it and no
+        # overlapping nse_charting rows remain. A partial bhavcopy must be
+        # fetched again so remaining fallback rows get replaced.
+        covers_universe = universe_count == 0 or official_count >= universe_count
+        if official_count >= BHAVCOPY_MIN_ROWS and covers_universe and charting_count == 0:
             logger.info(f"ticker_daily_update_sync: {date_str} already has {official_count} final bhavcopy rows — skipping")
-            continue
-        if not is_today and row_count >= BHAVCOPY_MIN_ROWS:
-            logger.info(f"ticker_daily_update_sync: {date_str} already has {row_count} rows — skipping")
             continue
 
         logger.info(f"ticker_daily_update_sync: fetching bhavcopy for {date_str} (currently {row_count} rows)")

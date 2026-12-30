@@ -934,11 +934,14 @@ export function WatchWidget() {
     marketDataService.requestChangeRanges(symbols);
     marketDataService.requestSymbolData(symbols);
 
-    // Periodic refresh matching original staleTime intervals
+    // Periodic refresh matching original staleTime intervals.
+    // Skip the tick while the document is hidden (paused, not queued).
     const symbolDataInterval = setInterval(() => {
+      if (document.hidden) return;
       marketDataService.requestSymbolData(symbols);
     }, 60_000);
     const changeRangesInterval = setInterval(() => {
+      if (document.hidden) return;
       marketDataService.requestChangeRanges(symbols);
     }, 300_000);
 
@@ -1043,8 +1046,9 @@ export function WatchWidget() {
     [activePanels, setNotifSymbolFilter],
   );
 
-  // Build derived row data
-  const rowDataList: WatchRowData[] = watchlist.map((item) => {
+  // Build derived row data (memoized so unchanged rows keep object identity
+  // and WatchRow's memo comparator skips them).
+  const rowDataList: WatchRowData[] = React.useMemo(() => watchlist.map((item) => {
     const quote = symbolDataMap.get(item.symbol);
     const ranges = changeRangesMap.get(item.symbol);
     const symbolKey = item.symbol.toUpperCase();
@@ -1078,7 +1082,18 @@ export function WatchWidget() {
       rangesLoading,
       fairValueLoading,
     };
-  });
+  }), [
+    watchlist,
+    symbolDataMap,
+    changeRangesMap,
+    fairValueBatchQuery.data,
+    fairValueBatchQuery.isLoading,
+    fairValueLiveQuery.data,
+    fairValueLiveQuery.isLoading,
+    symbolDataReceived,
+    changeRangesReceived,
+    alertCountMap,
+  ]);
 
   const handleHeaderClick = (column: SortColumn) => {
     if (suppressColumnClickRef.current) return;

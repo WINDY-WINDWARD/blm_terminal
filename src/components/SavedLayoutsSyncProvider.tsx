@@ -388,11 +388,12 @@ export function SavedLayoutsSyncProvider({ children }: { children: ReactNode }) 
   useEffect(() => {
     if (!userId) return;
     const interval = setInterval(() => {
+      if (document.hidden) return;
       const queue = getUserQueue(userId);
       if (queue.length > 0) {
         processPendingQueue(userId);
       }
-    }, 10_000);
+    }, 30_000);
     return () => clearInterval(interval);
   }, [userId, processPendingQueue]);
 

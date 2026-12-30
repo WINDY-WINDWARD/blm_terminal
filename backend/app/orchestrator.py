@@ -90,8 +90,16 @@ class Orchestrator:
         from app.services.morningstar_client import init_client
         from app.workers.lifecycle import start_all_workers
 
-        # Init Morningstar client (was in main.py)
-        await init_client()
+        # Init Morningstar client in the background so it does not delay startup.
+        async def _init_morningstar_bg() -> None:
+            try:
+                await init_client()
+            except Exception:
+                logger.exception("Morningstar client init failed")
+
+        self._asyncio_tasks.append(
+            asyncio.create_task(_init_morningstar_bg(), name="morningstar-init")
+        )
 
         # Register all jobs and spawn all worker daemon threads.
         # start_all_workers() still handles the threading.Event gates for the

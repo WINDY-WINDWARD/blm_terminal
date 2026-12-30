@@ -17,6 +17,50 @@ try {
   console.error('Failed to sync initial local storage:', e);
 }
 
+// Mirror every localStorage change (including direct setItem calls and keys
+// written before a reload) back to Electron's disk store. The next launch uses
+// a new random port, so without this mirror the origin-scoped state is lost.
+const storageSnapshot = new Map();
+try {
+  for (let i = 0; i < localStorage.length; i += 1) {
+    const key = localStorage.key(i);
+    if (key !== null) storageSnapshot.set(key, localStorage.getItem(key));
+  }
+} catch (e) {
+  console.error('Failed to snapshot initial local storage:', e);
+}
+
+function syncLocalStorageToDisk() {
+  try {
+    const changed = {};
+    const seen = new Set();
+    for (let i = 0; i < localStorage.length; i += 1) {
+      const key = localStorage.key(i);
+      if (key === null) continue;
+      seen.add(key);
+      const value = localStorage.getItem(key);
+      if (value !== null && storageSnapshot.get(key) !== value) {
+        changed[key] = value;
+        storageSnapshot.set(key, value);
+      }
+    }
+    const removed = [];
+    for (const key of storageSnapshot.keys()) {
+      if (!seen.has(key)) {
+        removed.push(key);
+        storageSnapshot.delete(key);
+      }
+    }
+    if (Object.keys(changed).length > 0) ipcRenderer.send('storage-sync-many', changed);
+    if (removed.length > 0) ipcRenderer.send('storage-remove-many', removed);
+  } catch (e) {
+    console.error('Failed to mirror local storage:', e);
+  }
+}
+
+setInterval(syncLocalStorageToDisk, 1000);
+window.addEventListener('pagehide', syncLocalStorageToDisk);
+
 contextBridge.exposeInMainWorld('electronAPI', {
   getAppVersion: () => ipcRenderer.invoke('get-app-version'),
   detectAiClients: () => ipcRenderer.invoke('detect-ai-clients'),

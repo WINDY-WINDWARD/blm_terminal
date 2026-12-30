@@ -2678,25 +2678,6 @@ export function AnalysisWidget() {
   const [selectedSectorSlug, setSelectedSectorSlug] = useState<string | null>(null);
   const [selectedIndustrySlug, setSelectedIndustrySlug] = useState<string | null>(null);
 
-  // Time display
-  const [currentTime, setCurrentTime] = useState('');
-  useEffect(() => {
-    const updateTime = () => {
-      const now = new Date();
-      setCurrentTime(
-        now.toLocaleTimeString('en-IN', {
-          hour: '2-digit',
-          minute: '2-digit',
-          hour12: false,
-          timeZone: 'Asia/Kolkata',
-        }) + ' IST',
-      );
-    };
-    updateTime();
-    const interval = setInterval(updateTime, 10000);
-    return () => clearInterval(interval);
-  }, []);
-
   // Backend queries: sectors and industries
   const {
     data: sectors = [],
@@ -2827,7 +2808,7 @@ export function AnalysisWidget() {
 
         <div className="flex items-center gap-1.5 text-[9px] uppercase tracking-wider text-white/40">
           <span className="inline-block h-1.5 w-1.5 rounded-full bg-terminal-green" />
-          <span className="tabular-nums">{currentTime || 'LIVE'}</span>
+          <AnalysisClock />
         </div>
       </div>
 
@@ -2872,4 +2853,27 @@ export function AnalysisWidget() {
       </div>
     </div>
   );
+}
+
+function AnalysisClock() {
+  const [currentTime, setCurrentTime] = useState('');
+  useEffect(() => {
+    const updateTime = () => {
+      const now = new Date();
+      setCurrentTime(
+        now.toLocaleTimeString('en-IN', {
+          hour: '2-digit',
+          minute: '2-digit',
+          hour12: false,
+          timeZone: 'Asia/Kolkata',
+        }) + ' IST',
+      );
+    };
+    updateTime();
+    const interval = setInterval(() => {
+      if (!document.hidden) updateTime();
+    }, 10000);
+    return () => clearInterval(interval);
+  }, []);
+  return <span className="tabular-nums">{currentTime || 'LIVE'}</span>;
 }

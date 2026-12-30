@@ -18,11 +18,13 @@ Public functions (7):
 - ``_watchlist_news_sync()`` — refresh news for every symbol
   on every watchlist
 
-Public constants (3):
+Public constants (4):
 - ``NEWS_CRON`` — every-5-minutes cron for the periodic crawl
 - ``NEWS_CRAWL_MAX_INTERVAL`` — backoff ceiling (30 min)
 - ``WATCHLIST_NEWS_STALE_SECONDS`` — skip re-fetch if a
   symbol's news is fresher than 5 min
+- ``WATCHLIST_NEWS_MAX_SYMBOLS`` — per-run cap on watchlist
+  symbols refreshed (25)
 
 A.13: migrated ``_bg_impl`` references to canonical imports.
 """
@@ -37,6 +39,7 @@ logger = logging.getLogger(__name__)
 NEWS_CRON = "*/5 * * * *"
 NEWS_CRAWL_MAX_INTERVAL = 30 * 60
 WATCHLIST_NEWS_STALE_SECONDS = 5 * 60
+WATCHLIST_NEWS_MAX_SYMBOLS = 25
 
 
 async def _crawl_news_async(pages: int) -> int:
@@ -246,7 +249,7 @@ def _watchlist_news_sync() -> None:
 
     from sqlalchemy import func, select
 
-    from app.backgroundtasks._runtime import _shutdown_event, _sleep_interruptible
+    from app.backgroundtasks._runtime import _shutdown_event
     from app.database import _SyncSessionLocal
     from app.jobs.runner import update_job_status_sync
     from app.models.news import NewsArticle
@@ -264,6 +267,7 @@ def _watchlist_news_sync() -> None:
             logger.debug("watchlist_news_sync: watchlist is empty, skipping")
             return
 
+        symbols = symbols[:WATCHLIST_NEWS_MAX_SYMBOLS]
         total = len(symbols)
         logger.info("watchlist_news_sync: refreshing news for %d symbols: %s", total, symbols)
 
@@ -299,9 +303,6 @@ def _watchlist_news_sync() -> None:
                 logger.info("watchlist_news_sync: %s — %d articles stored/tagged", symbol, count)
             except Exception:
                 logger.exception("watchlist_news_sync: failed for %s", symbol)
-
-            if _sleep_interruptible(2.0):
-                return
 
         logger.info("watchlist_news_sync: complete")
     except Exception:

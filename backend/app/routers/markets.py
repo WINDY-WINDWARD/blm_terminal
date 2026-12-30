@@ -26,8 +26,12 @@ from app.services.market_data import (
     fetch_change_ranges_batch,
     fetch_symbol_data_batch,
 )
+from cachetools import TTLCache as _TTLCache
 
 logger = logging.getLogger(__name__)
+
+_fii_dii_cache: _TTLCache = _TTLCache(maxsize=2, ttl=300.0)
+_stocks_categories_cache: _TTLCache = _TTLCache(maxsize=1, ttl=300.0)
 
 router = APIRouter(prefix="/markets", tags=["markets"])
 
@@ -134,6 +138,9 @@ async def get_industry_stocks(
 async def get_stocks_categories(
     db: AsyncSession = Depends(get_db),
 ) -> dict[str, dict[str, str]]:
+    cached = _stocks_categories_cache.get("categories")
+    if cached is not None:
+        return cached
     stmt = select(MarketCategoryStock.symbol, MarketCategoryStock.categories)
     res = await db.execute(stmt)
     mapping: dict[str, dict[str, str]] = {}
@@ -151,6 +158,8 @@ async def get_stocks_categories(
             "industry": ind or "Diversified",
             "sector": sec or "General",
         }
+    if mapping:
+        _stocks_categories_cache["categories"] = mapping
     return mapping
 
 
@@ -256,6 +265,10 @@ async def get_fii_dii() -> dict:
     
     Returns a JSON list of records containing buyValue, sellValue, netValue for FII and DII.
     """
+    cached = _fii_dii_cache.get("fiidii")
+    if cached is not None:
+        return cached
+
     def _fetch():
         import nsepython
         df = nsepython.nse_fiidii()
@@ -269,7 +282,10 @@ async def get_fii_dii() -> dict:
 
     try:
         data = await asyncio.to_thread(_fetch)
-        return {"data": data}
+        result = {"data": data}
+        if data:
+            _fii_dii_cache["fiidii"] = result
+        return result
     except Exception as e:
         logger.error(f"Failed to fetch FII/DII data: {e}")
         raise HTTPException(status_code=500, detail="Failed to fetch FII/DII data")

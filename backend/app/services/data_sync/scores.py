@@ -18,6 +18,7 @@ from __future__ import annotations
 
 import gc
 import logging
+from bisect import bisect_left
 from datetime import datetime
 from typing import Optional
 
@@ -119,15 +120,14 @@ def _ticker_scores_sync() -> None:
         valid_6m = {r["symbol"]: r["return_6m"] for r in results if r["return_6m"] is not None}
         valid_vol = {r["symbol"]: r["volume_ratio_20d"] for r in results if r["volume_ratio_20d"] is not None}
 
-        values_3m = list(valid_3m.values())
-        values_6m = list(valid_6m.values())
-        values_vol = list(valid_vol.values())
+        values_3m = sorted(valid_3m.values())
+        values_6m = sorted(valid_6m.values())
+        values_vol = sorted(valid_vol.values())
 
-        def percentile_rank(value: Optional[float], all_vals: list[float]) -> float:
-            if value is None or not all_vals:
+        def percentile_rank(value: Optional[float], sorted_vals: list[float]) -> float:
+            if value is None or not sorted_vals:
                 return 50.0
-            sorted_vals = sorted(all_vals)
-            rank = sum(1 for v in sorted_vals if v < value)
+            rank = bisect_left(sorted_vals, value)
             return (rank / len(sorted_vals)) * 100
 
         scores: list[tuple[str, float]] = []

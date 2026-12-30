@@ -434,7 +434,8 @@ export function ScreenerWidget() {
       return (await res.json()) as ScreenerResponse;
     },
     staleTime: 60_000,
-    refetchInterval: 120_000,
+    refetchInterval: 300_000,
+    refetchIntervalInBackground: false,
     retry: false,
   });
 

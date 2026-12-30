@@ -35,7 +35,14 @@ from app.services import returns as returns_service
 from app.services import momentum as momentum_service
 from app.services import indicators as indicators_service
 from app.services import screener as screener_service
-from app.services.nse_charting_client import api_now_s, fetch_candles_async, to_api_ms, to_api_s
+from app.services.nse_charting_client import (
+    ChartingUpstreamError,
+    ScripcodeNotFound,
+    api_now_s,
+    fetch_candles_async,
+    to_api_ms,
+    to_api_s,
+)
 from app.jobs.runner import trigger_job
 
 router = APIRouter(prefix="/ticker", tags=["ticker"])
@@ -402,9 +409,9 @@ async def get_indicators(
     sym = symbol.upper()
     iv = interval.lower()
     if iv == "1d":
-        return indicators_service.get_indicators(sym)
+        return await asyncio.to_thread(indicators_service.get_indicators, sym)
     if iv in ("1h", "w", "m"):
-        return indicators_service.get_intraday_indicators(sym, iv)
+        return await asyncio.to_thread(indicators_service.get_intraday_indicators, sym, iv)
     raise HTTPException(
         status_code=status.HTTP_400_BAD_REQUEST,
         detail=f"Invalid interval '{interval}'. Must be one of: 1d, 1h, W, M",
@@ -695,9 +702,17 @@ async def get_intraday_ohlcv(
                 raw_rows = await _fetch_nse_chunked(symbol, interval, fetch_from, req_to_ts, "passthru")
             else:
                 raw_rows = await fetch_candles_async(symbol, interval, from_ts=fetch_from, to_ts=req_to_ts)
-        except ValueError as exc:
+        except ScripcodeNotFound as exc:
+            raise HTTPException(
+                status_code=status.HTTP_404_NOT_FOUND,
+                detail=f"No NSE charting scripcode for {symbol}",
+            ) from exc
+        except (ChartingUpstreamError, ValueError) as exc:
             logging.getLogger(__name__).warning("[intraday] Pass-through live fetch failed for %s/%s: %s", symbol, interval, exc)
-            raw_rows = []
+            raise HTTPException(
+                status_code=status.HTTP_503_SERVICE_UNAVAILABLE,
+                detail=f"NSE charting upstream unavailable: {str(exc)[:200]}",
+            ) from exc
 
         candle_rows = []
         for c in raw_rows or []:

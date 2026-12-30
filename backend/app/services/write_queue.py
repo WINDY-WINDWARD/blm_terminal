@@ -670,6 +670,34 @@ def _get_db_path() -> str:
     return settings.db_path
 
 
+# Shared raw connection for the api_cache flush helpers. Opened lazily and
+# pragma-configured once. Access is serialised by ``_api_cache_conn_lock``
+# (writer thread during normal operation, bypass callers when disabled).
+_api_cache_conn: sqlite3.Connection | None = None
+_api_cache_conn_path: str | None = None
+_api_cache_conn_lock = threading.Lock()
+
+
+def _get_api_cache_conn() -> sqlite3.Connection:
+    """Return the shared api_cache connection, reopening if the DB path changed."""
+    global _api_cache_conn, _api_cache_conn_path
+    db_path = _get_db_path()
+    conn = _api_cache_conn
+    if conn is not None and _api_cache_conn_path != db_path:
+        try:
+            conn.close()
+        except Exception:
+            pass
+        conn = None
+        _api_cache_conn = None
+    if conn is None:
+        conn = sqlite3.connect(db_path, isolation_level=None, check_same_thread=False)
+        _apply_sqlite_pragmas(conn.cursor())
+        _api_cache_conn = conn
+        _api_cache_conn_path = db_path
+    return conn
+
+
 def _flush_pending_api_cache() -> None:
     """Flush all coalesced api_cache writes in one batch."""
     global _api_flush_pending
@@ -682,62 +710,59 @@ def _flush_pending_api_cache() -> None:
         return
 
     t0 = time.monotonic()
-    db_path = _get_db_path()
-    conn = sqlite3.connect(db_path, isolation_level=None, check_same_thread=False)
-    try:
-        cursor = conn.cursor()
-        _apply_sqlite_pragmas(cursor)
-
-        # BEGIN IMMEDIATE — acquires RESERVED lock immediately so we fail
-        # fast if another writer holds EXCLUSIVE.
-        for attempt in range(5):
-            try:
-                cursor.execute("BEGIN IMMEDIATE")
-                break
-            except sqlite3.OperationalError:
-                if attempt < 4:
-                    time.sleep(_LOCK_RETRY_SLEEP * (attempt + 1))
-                else:
-                    logger.warning("write_queue: BEGIN IMMEDIATE failed after 5 attempts, dropping %d api_cache items", len(items))
-                    return
-
-        rows = []
-        for key, (payload, created, expires) in items.items():
-            # Convert float epochs to ISO strings if needed (SQLAlchemy DateTime expects string/datetime)
-            if isinstance(created, float):
-                from datetime import datetime, timezone
-                created = datetime.fromtimestamp(created, tz=timezone.utc).replace(tzinfo=None).isoformat(sep=' ')
-            if isinstance(expires, float):
-                from datetime import datetime, timezone
-                expires = datetime.fromtimestamp(expires, tz=timezone.utc).replace(tzinfo=None).isoformat(sep=' ')
-            rows.append((key, payload, created, expires))
-
-        cursor.executemany(
-            """INSERT INTO api_cache (key, payload, created_at, expires_at)
-               VALUES (?, ?, ?, ?)
-               ON CONFLICT(key) DO UPDATE SET
-                 payload = excluded.payload,
-                 created_at = excluded.created_at,
-                 expires_at = excluded.expires_at""",
-            rows,
-        )
-        cursor.execute("COMMIT")
-        logger.debug("write_queue: flushed %d api_cache rows", len(rows))
-        exec_ms = (time.monotonic() - t0) * 1000
-        with _metrics_lock:
-            bucket = _metrics_per_prio.setdefault(PRIO_API_CACHE, {"enqueued": 0, "executed": 0})
-            bucket["executed"] += len(rows)
-            _metrics_counters["executed"] += len(rows)
-        _record_batch_completed(exec_ms, len(rows), 0.0)
-        _evaluate_threshold_alerts(exec_ms, 0.0)
-    except Exception:
-        logger.exception("write_queue: api_cache flush failed")
+    with _api_cache_conn_lock:
         try:
-            cursor.execute("ROLLBACK")
+            conn = _get_api_cache_conn()
+            cursor = conn.cursor()
+
+            # BEGIN IMMEDIATE — acquires RESERVED lock immediately so we fail
+            # fast if another writer holds EXCLUSIVE.
+            for attempt in range(5):
+                try:
+                    cursor.execute("BEGIN IMMEDIATE")
+                    break
+                except sqlite3.OperationalError:
+                    if attempt < 4:
+                        time.sleep(_LOCK_RETRY_SLEEP * (attempt + 1))
+                    else:
+                        logger.warning("write_queue: BEGIN IMMEDIATE failed after 5 attempts, dropping %d api_cache items", len(items))
+                        return
+
+            rows = []
+            for key, (payload, created, expires) in items.items():
+                # Convert float epochs to ISO strings if needed (SQLAlchemy DateTime expects string/datetime)
+                if isinstance(created, float):
+                    from datetime import datetime, timezone
+                    created = datetime.fromtimestamp(created, tz=timezone.utc).replace(tzinfo=None).isoformat(sep=' ')
+                if isinstance(expires, float):
+                    from datetime import datetime, timezone
+                    expires = datetime.fromtimestamp(expires, tz=timezone.utc).replace(tzinfo=None).isoformat(sep=' ')
+                rows.append((key, payload, created, expires))
+
+            cursor.executemany(
+                """INSERT INTO api_cache (key, payload, created_at, expires_at)
+                   VALUES (?, ?, ?, ?)
+                   ON CONFLICT(key) DO UPDATE SET
+                     payload = excluded.payload,
+                     created_at = excluded.created_at,
+                     expires_at = excluded.expires_at""",
+                rows,
+            )
+            cursor.execute("COMMIT")
+            logger.debug("write_queue: flushed %d api_cache rows", len(rows))
+            exec_ms = (time.monotonic() - t0) * 1000
+            with _metrics_lock:
+                bucket = _metrics_per_prio.setdefault(PRIO_API_CACHE, {"enqueued": 0, "executed": 0})
+                bucket["executed"] += len(rows)
+                _metrics_counters["executed"] += len(rows)
+            _record_batch_completed(exec_ms, len(rows), 0.0)
+            _evaluate_threshold_alerts(exec_ms, 0.0)
         except Exception:
-            pass
-    finally:
-        conn.close()
+            logger.exception("write_queue: api_cache flush failed")
+            try:
+                cursor.execute("ROLLBACK")
+            except Exception:
+                pass
 
 
 def _flush_pending_jobs() -> None:
@@ -766,30 +791,27 @@ def _flush_single_api_cache(key: str, payload: str, created: float, expires: flo
     if isinstance(expires, float):
         from datetime import datetime, timezone
         expires = datetime.fromtimestamp(expires, tz=timezone.utc).replace(tzinfo=None).isoformat(sep=' ')
-    db_path = _get_db_path()
-    conn = sqlite3.connect(db_path, isolation_level=None, check_same_thread=False)
-    try:
-        cursor = conn.cursor()
-        _apply_sqlite_pragmas(cursor)
-        cursor.execute("BEGIN IMMEDIATE")
-        cursor.execute(
-            """INSERT INTO api_cache (key, payload, created_at, expires_at)
-               VALUES (?, ?, ?, ?)
-               ON CONFLICT(key) DO UPDATE SET
-                 payload = excluded.payload,
-                 created_at = excluded.created_at,
-                 expires_at = excluded.expires_at""",
-            (key, payload, created, expires),
-        )
-        cursor.execute("COMMIT")
-    except Exception:
-        logger.debug("write_queue: single api_cache write failed for %s", key, exc_info=True)
+    with _api_cache_conn_lock:
         try:
-            cursor.execute("ROLLBACK")
+            conn = _get_api_cache_conn()
+            cursor = conn.cursor()
+            cursor.execute("BEGIN IMMEDIATE")
+            cursor.execute(
+                """INSERT INTO api_cache (key, payload, created_at, expires_at)
+                   VALUES (?, ?, ?, ?)
+                   ON CONFLICT(key) DO UPDATE SET
+                     payload = excluded.payload,
+                     created_at = excluded.created_at,
+                     expires_at = excluded.expires_at""",
+                (key, payload, created, expires),
+            )
+            cursor.execute("COMMIT")
         except Exception:
-            pass
-    finally:
-        conn.close()
+            logger.debug("write_queue: single api_cache write failed for %s", key, exc_info=True)
+            try:
+                cursor.execute("ROLLBACK")
+            except Exception:
+                pass
 
 
 def _writer_loop() -> None:
@@ -832,7 +854,9 @@ def _writer_loop() -> None:
             try:
                 prio, seq, item = _pq.get(timeout=0.2)
             except queue.Empty:
-                # No items — flush any pending coalesces
+                # No items — flush any pending batch and coalesces so a lone
+                # item does not wait for the next enqueue.
+                _flush_batch()
                 _flush_pending_api_cache()
                 _flush_pending_jobs()
                 continue
@@ -882,6 +906,19 @@ def _writer_loop() -> None:
             pass
 
 
+# Per-callable signature cache — avoids re-running inspect.signature on every
+# batch item. Only the writer thread reads/writes it in production.
+_param_cache: dict[Callable, Any] = {}
+
+
+def _params_for(fn: Callable) -> Any:
+    params = _param_cache.get(fn)
+    if params is None:
+        params = inspect.signature(fn).parameters
+        _param_cache[fn] = params
+    return params
+
+
 def _execute_batch(
     cursor: sqlite3.Cursor,
     conn: sqlite3.Connection,
@@ -900,9 +937,8 @@ def _execute_batch(
     t0 = time.monotonic()
     for fn, args, kwargs, _prio in batch:
         try:
-            # Check if fn accepts cursor or conn
-            sig = inspect.signature(fn)
-            params = sig.parameters
+            # Check if fn accepts cursor or conn (signature cached per callable)
+            params = _params_for(fn)
             call_kwargs = dict(kwargs)
             if "cursor" in params and "cursor" not in call_kwargs:
                 call_kwargs["cursor"] = cursor

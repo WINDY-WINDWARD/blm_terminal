@@ -153,23 +153,21 @@ export function TickerBar() {
   // Build merged symbol list (deduplicated)
   const allSymbols = useMemo(() => {
     const symbols: string[] = [];
+    const seen = new Set<string>();
+    const add = (sym: string | undefined | null) => {
+      if (sym && !seen.has(sym)) {
+        seen.add(sym);
+        symbols.push(sym);
+      }
+    };
 
     if (useTopMovers) {
-      for (const item of gainers) {
-        if (item.symbol && !symbols.includes(item.symbol)) symbols.push(item.symbol);
-      }
-      for (const item of losers) {
-        if (item.symbol && !symbols.includes(item.symbol)) symbols.push(item.symbol);
-      }
+      for (const item of gainers) add(item.symbol);
+      for (const item of losers) add(item.symbol);
     } else {
-      for (const item of watchlistItems) {
-        if (item.symbol && !symbols.includes(item.symbol)) symbols.push(item.symbol);
-      }
+      for (const item of watchlistItems) add(item.symbol);
     }
-
-    for (const sym of activeAiSymbols) {
-      if (!symbols.includes(sym)) symbols.push(sym);
-    }
+    for (const sym of activeAiSymbols) add(sym);
 
     return symbols;
   }, [useTopMovers, gainers, losers, watchlistItems, activeAiSymbols]);
@@ -213,6 +211,7 @@ export function TickerBar() {
     const unsub = marketWsService.onSymbolData(handleSymbolData);
 
     const interval = setInterval(() => {
+      if (document.hidden) return;
       marketWsService.requestSymbolData(allSymbols);
     }, 30_000);
 

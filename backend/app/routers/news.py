@@ -41,6 +41,7 @@ from app.services.news_aggregator import (
 )
 from app.services.pagination import paginate
 from app.services.news_fetcher import SOURCE_NAME, news_fetcher
+from app.services.coalesce import coalesce
 from app.services.news_sources import (
     ALL_SOURCES,
     SourceCategory,
@@ -242,9 +243,12 @@ async def get_company_news(
     iinvest_attempted = False
     if source in ("auto", "iinvest", "merged"):
         try:
-            await fetch_iinvest_company_news(
-                symbol=symbol_upper, db=db, days=days, limit=limit,
-                refresh=refresh,
+            await coalesce(
+                f"company-news:{symbol_upper}:{days}:{limit}:{refresh}",
+                lambda: fetch_iinvest_company_news(
+                    symbol=symbol_upper, db=db, days=days, limit=limit,
+                    refresh=refresh,
+                ),
             )
             iinvest_attempted = True
         except Exception as exc:

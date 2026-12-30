@@ -82,9 +82,8 @@ app.prepare().then(() => {
       req.headers['x-blm-token'] = launchToken;
     }
 
-    const { pathname, query } = parse(req.url || '', true);
-    void query;
-    handle(req, res, parse(req.url, true));
+    const parsedUrl = parse(req.url || '', true);
+    handle(req, res, parsedUrl);
   });
 
   server.on('upgrade', (req, socket, head) => {

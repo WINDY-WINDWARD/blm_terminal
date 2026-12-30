@@ -67,8 +67,8 @@ _FALLBACK_MC_URL_MAP: dict[str, str] = {
 # Matches only real article URLs: end with -NNNNNN.html (6+ digits)
 ARTICLE_PATTERN = re.compile(r"-\d{6,}\.html$")
 
-CONCURRENCY_LIMIT = 3
-REQUEST_DELAY = 1.0
+CONCURRENCY_LIMIT = 8
+REQUEST_DELAY = 0.2
 ARTICLE_BATCH_SIZE = 10
 
 # ── Realistic Browser Presets (fully consistent header sets) ──────────────
@@ -1190,21 +1190,71 @@ async def fetch_iinvest_company_news(
         return []
 
     _MAX_PAGES = 5
+    _PAGE_CONCURRENCY = 4
     matched: list[dict] = []
     pages_fetched = 0
     scanned = 0
+    client = get_iinvest_client()
+
+    def _consume_page(data: Any) -> None:
+        nonlocal scanned
+        for story in _extract_stories(data):
+            scanned += 1
+            if isin in _story_isins(story):
+                matched.append(story)
+                if len(matched) >= limit:
+                    break
+
+    def _planned_pages(first_payload: Any) -> int:
+        pages = _MAX_PAGES
+        try:
+            paging = {}
+            if isinstance(first_payload, dict):
+                resp = first_payload.get("response") or {}
+                if isinstance(resp, dict):
+                    paging = resp.get("pagingInfo") or first_payload.get("pagingInfo") or {}
+                if not paging:
+                    paging = first_payload.get("pagingInfo") or {}
+            if isinstance(paging, dict):
+                explicit = paging.get("noOfPages") or paging.get("totalPages")
+                if explicit:
+                    pages = int(explicit)
+                else:
+                    total = paging.get("total") or paging.get("totalRecords")
+                    size = paging.get("pageSize") or 50
+                    if total:
+                        pages = (int(total) + int(size) - 1) // int(size)
+        except Exception:
+            pages = _MAX_PAGES
+        return max(1, min(_MAX_PAGES, pages))
+
     try:
-        for page in range(1, _MAX_PAGES + 1):
-            data = await get_iinvest_client().get_news([isin], page=page, size=50)
-            pages_fetched = page
-            for story in _extract_stories(data):
-                scanned += 1
-                if isin in _story_isins(story):
-                    matched.append(story)
-                    if len(matched) >= limit:
-                        break
-            if len(matched) >= limit:
-                break
+        first_payload = await client.get_news([isin], page=1, size=50)
+        pages_fetched = 1
+        _consume_page(first_payload)
+        total_pages = _planned_pages(first_payload)
+        if len(matched) < limit and total_pages > 1:
+            sem = asyncio.Semaphore(_PAGE_CONCURRENCY)
+
+            async def _fetch_page(page: int) -> tuple[int, Any]:
+                async with sem:
+                    return page, await client.get_news([isin], page=page, size=50)
+
+            results = await asyncio.gather(
+                *(_fetch_page(p) for p in range(2, total_pages + 1)),
+                return_exceptions=True,
+            )
+            for result in results:
+                if isinstance(result, BaseException):
+                    logger.warning(
+                        "fetch_iinvest_company_news: page failed for %s: %s",
+                        symbol_upper, result,
+                    )
+                    continue
+                page, data = result
+                pages_fetched = max(pages_fetched, page)
+                if len(matched) < limit:
+                    _consume_page(data)
     except Exception as exc:
         logger.warning(
             "fetch_iinvest_company_news: iinvest unavailable for %s: %s",

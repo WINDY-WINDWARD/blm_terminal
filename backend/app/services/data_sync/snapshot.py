@@ -23,7 +23,7 @@ import logging
 from datetime import date, datetime
 
 import pandas as pd
-from sqlalchemy import select
+from sqlalchemy import func, select
 from sqlalchemy.dialects.sqlite import insert as sqlite_insert
 
 from app.models.stockuniverse import StockUniverse
@@ -136,19 +136,34 @@ def _screener_snapshot_sync(
     intraday_value_cols = [c[1] for c in _INTRADAY_COLS]
     with _SyncSessionLocal() as db:
         for iv in ("1h", "W", "M"):
-            stmt = (
-                select(TickerIntraday.symbol, *[intraday_attr_map[c] for c in intraday_value_cols])
+            # Pick the latest row per symbol in SQL (row_number over symbol,
+            # newest timestamp first), so only one row per symbol leaves the DB.
+            rn = func.row_number().over(
+                partition_by=TickerIntraday.symbol,
+                order_by=TickerIntraday.timestamp.desc(),
+            ).label("rn")
+            ranked = (
+                select(
+                    TickerIntraday.symbol.label("symbol"),
+                    *[
+                        intraday_attr_map[c].label(c)
+                        for c in intraday_value_cols
+                    ],
+                    rn,
+                )
                 .where(TickerIntraday.symbol.in_(symbols))
                 .where(TickerIntraday.interval == iv)
-                .order_by(TickerIntraday.symbol, TickerIntraday.timestamp.desc())
+                .subquery()
             )
-            # Reduce to latest per symbol (rows already sorted desc)
-            seen: set[str] = set()
+            stmt = (
+                select(
+                    ranked.c.symbol,
+                    *[ranked.c[c] for c in intraday_value_cols],
+                )
+                .where(ranked.c.rn == 1)
+            )
             for row in db.execute(stmt).all():
                 sym = row[0]
-                if sym in seen:
-                    continue
-                seen.add(sym)
                 rec = dict(zip(intraday_value_cols, row[1:]))
                 intraday_latest[(sym, iv)] = rec
 
